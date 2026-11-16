@@ -222,9 +222,9 @@ async fn connect(a: &Node, b: &Node) -> (PieceSender, PieceSender) {
 
 fn pieces(i: u8) -> ObjectPieces {
     ObjectPieces {
-        object_id: vec![i],
-        metadata: Some(vec![i, i]),
-        pieces: Some(vec![i; 3]),
+        object_id: vec![i].into(),
+        metadata: Some(vec![i, i].into()),
+        pieces: Some(vec![i; 3].into()),
     }
 }
 
@@ -232,9 +232,9 @@ fn pieces(i: u8) -> ObjectPieces {
 /// buffers.
 fn large_pieces(i: u32) -> ObjectPieces {
     ObjectPieces {
-        object_id: i.to_be_bytes().to_vec(),
+        object_id: i.to_be_bytes().to_vec().into(),
         metadata: None,
-        pieces: Some(vec![0; 32 * 1024]),
+        pieces: Some(vec![0; 32 * 1024].into()),
     }
 }
 

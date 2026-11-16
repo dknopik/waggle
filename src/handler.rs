@@ -25,6 +25,7 @@ use std::{
 };
 
 use async_channel::{Sender, bounded};
+use bytes::Bytes;
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use libp2p::{
     PeerId,
@@ -131,11 +132,15 @@ pub enum TopicEvent {
 }
 
 /// A set of object pieces of one object, exchanged with a peer on a topic.
+///
+/// The fields are [`Bytes`], so cloning them does not copy their content:
+/// what is sent to several peers can be queued for each of them without
+/// holding it in memory once per peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectPieces {
-    pub object_id: Vec<u8>,
-    pub metadata: Option<Vec<u8>>,
-    pub pieces: Option<Vec<u8>>,
+    pub object_id: Bytes,
+    pub metadata: Option<Bytes>,
+    pub pieces: Option<Bytes>,
 }
 
 impl From<proto::ObjectPieces> for ObjectPieces {
