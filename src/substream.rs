@@ -29,6 +29,7 @@ use futures::{AsyncWriteExt, Sink, Stream, StreamExt, future::BoxFuture};
 use libp2p::{PeerId, Stream as Libp2pStream, swarm::ConnectionId};
 
 use crate::{
+    config::ReceiveObserver,
     handler::{Delivery, ObjectPieces, TopicEvent},
     protocol::PieceCodec,
 };
@@ -49,6 +50,7 @@ pub struct Outbound {
     connection_id: ConnectionId,
     /// The sending half of the topic's channel.
     sender: Sender<TopicEvent>,
+    receive_observer: Option<ReceiveObserver>,
     /// Resolves when the channel closes.
     unsubscribed: BoxFuture<'static, ()>,
     /// The message waiting for room in the channel. Resolves to `false` when
@@ -82,6 +84,7 @@ impl Outbound {
         connection_id: ConnectionId,
         framed: Framed<Libp2pStream, PieceCodec>,
         sender: Sender<TopicEvent>,
+        receive_observer: Option<ReceiveObserver>,
     ) -> Self {
         // `Sender::closed` borrows the sender, so the future owns a clone.
         let watched = sender.clone();
@@ -90,6 +93,7 @@ impl Outbound {
             peer_id,
             connection_id,
             sender,
+            receive_observer,
             unsubscribed: Box::pin(async move { watched.closed().await }),
             delivery: None,
             state: OutboundState::Active(framed),
@@ -230,11 +234,23 @@ impl Future for Outbound {
                     }
 
                     match framed.poll_next_unpin(cx) {
-                        Poll::Ready(Some(Ok(pieces))) => this.deliver(TopicEvent::Pieces {
-                            peer_id: this.peer_id,
-                            connection_id: this.connection_id,
-                            pieces: pieces.into(),
-                        }),
+                        Poll::Ready(Some(Ok(pieces))) => {
+                            let pieces: ObjectPieces = pieces.into();
+                            if let Some(observe) = this.receive_observer {
+                                observe(
+                                    &this.topic,
+                                    pieces.pieces.as_ref().map_or(0, bytes::Bytes::len),
+                                    pieces.metadata.as_ref().map_or(0, bytes::Bytes::len),
+                                    pieces.object_id.len(),
+                                );
+                            }
+                            this.deliver(TopicEvent::Pieces {
+                                peer_id: this.peer_id,
+                                connection_id: this.connection_id,
+                                pieces,
+                            });
+                        }
+
                         Poll::Ready(Some(Err(err))) => {
                             // TODO: Report a protocol violation when data is invalid?
                             tracing::debug!("Failed to decode piece: {err}");

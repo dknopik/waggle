@@ -358,6 +358,7 @@ impl ConnectionHandler for Handler {
                     self.connection_id,
                     substream,
                     sender,
+                    self.config.receive_observer,
                 ));
             }
             ConnectionEvent::DialUpgradeError(DialUpgradeError {

@@ -239,6 +239,51 @@ fn large_pieces(i: u32) -> ObjectPieces {
 }
 
 #[tokio::test]
+async fn receive_observer_counts_each_decoded_entry_once() {
+    use std::sync::Mutex;
+
+    static SEEN: Mutex<Vec<[usize; 3]>> = Mutex::new(Vec::new());
+    fn observe(topic: &[u8], pieces: usize, metadata: usize, id: usize) {
+        assert_eq!(topic, TOPIC);
+        SEEN.lock().unwrap().push([pieces, metadata, id]);
+    }
+
+    let mut a = Node::spawn(Config::default());
+    let mut b = Node::spawn(Config::default().set_receive_observer(observe));
+    let (a_b, _) = connect(&mut a, &mut b).await;
+    let entries = [
+        ObjectPieces {
+            object_id: vec![1].into(),
+            metadata: None,
+            pieces: None,
+        },
+        ObjectPieces {
+            object_id: vec![2; 2].into(),
+            metadata: Some(vec![3; 4].into()),
+            pieces: None,
+        },
+        ObjectPieces {
+            object_id: vec![3; 3].into(),
+            metadata: None,
+            pieces: Some(vec![4; 5].into()),
+        },
+        ObjectPieces {
+            object_id: vec![4; 4].into(),
+            metadata: Some(vec![5; 6].into()),
+            pieces: Some(vec![6; 7].into()),
+        },
+    ];
+    for entry in entries.iter().chain(entries.iter()) {
+        a_b.try_send(entry.clone()).unwrap();
+        assert_eq!(&b.recv(a.peer_id).await, entry);
+    }
+    assert_eq!(
+        *SEEN.lock().unwrap(),
+        [[0, 0, 1], [0, 4, 2], [5, 0, 3], [7, 6, 4]].repeat(2)
+    );
+}
+
+#[tokio::test]
 async fn pieces_flow_both_ways() {
     let a = Node::spawn(Config::default());
     let b = Node::spawn(Config::default());
