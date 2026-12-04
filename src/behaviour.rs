@@ -20,10 +20,11 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    sync::Arc,
     task::Poll,
 };
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use libp2p::{
     PeerId,
@@ -35,7 +36,9 @@ use libp2p::{
 
 use crate::{
     config::Config,
+    decoder::Decoder,
     handler::{self, Delivery, HandlerIn, PieceSender, TopicEvent},
+    substream::{Subscription, TopicChannel},
 };
 
 /// Event emitted by the waggle behaviour.
@@ -82,10 +85,10 @@ pub struct Behaviour {
     pending_events: VecDeque<ToSwarm<Event, HandlerIn>>,
     /// The remote peer behind each established connection.
     connections: HashMap<ConnectionId, PeerId>,
-    /// The topics the local node is subscribed to, with the sending half of
-    /// each topic's channel. A topic whose channel closed is unsubscribed,
-    /// and forgotten in `poll`.
-    subscribed_topics: HashMap<Vec<u8>, Sender<TopicEvent>>,
+    /// The topics the local node is subscribed to, with the decoders and the
+    /// sending half of each topic's channel. A topic whose channel closed is
+    /// unsubscribed, and forgotten in `poll`.
+    subscribed_topics: HashMap<Vec<u8>, Arc<dyn Subscription>>,
     /// Resolve with their topic when the application drops a topic's
     /// receiver.
     unsubscriptions: FuturesUnordered<BoxFuture<'static, Vec<u8>>>,
@@ -114,37 +117,67 @@ impl Behaviour {
     /// lasts until the receiver is dropped, which closes the topic's streams
     /// on every connection.
     ///
+    /// The connection handlers decode the object id, the metadata and the
+    /// pieces of what is received on the topic with `object_id_decoder`,
+    /// `metadata_decoder` and `pieces_decoder`, and deliver them as
+    /// [`DecodedPieces`](crate::decoder::DecodedPieces).
+    ///
+    /// `max_protobuf_size` is the maximum size in bytes of a protobuf
+    /// message received on the topic. A larger message ends the subscription
+    /// stream it arrived on, as does a message with a field that fails to
+    /// decode.
+    ///
     /// Returns `None` if the topic is already subscribed.
-    pub fn subscribe(&mut self, topic_id: Vec<u8>) -> Option<Receiver<TopicEvent>> {
+    // The return type is spelled out for the documentation.
+    #[allow(clippy::type_complexity)]
+    pub fn subscribe<I, M, P>(
+        &mut self,
+        topic_id: Vec<u8>,
+        object_id_decoder: I,
+        metadata_decoder: M,
+        pieces_decoder: P,
+        max_protobuf_size: usize,
+    ) -> Option<Receiver<TopicEvent<I::Output, M::Output, P::Output>>>
+    where
+        I: Decoder,
+        M: Decoder,
+        P: Decoder,
+    {
         if self
             .subscribed_topics
             .get(&topic_id)
-            .is_some_and(|sender| !sender.is_closed())
+            .is_some_and(|subscription| !subscription.is_closed())
         {
             return None;
         }
 
         let (sender, receiver) = async_channel::bounded(self.config.max_receive_queue_len().get());
-        // Hand every connection a clone of the topic's sender.
+        let subscription: Arc<dyn Subscription> = Arc::new(TopicChannel::new(
+            object_id_decoder,
+            metadata_decoder,
+            pieces_decoder,
+            max_protobuf_size,
+            sender,
+        ));
+        // Hand every connection the topic's subscription.
         for (connection_id, peer_id) in &self.connections {
             self.pending_events.push_back(ToSwarm::NotifyHandler {
                 peer_id: *peer_id,
                 handler: NotifyHandler::One(*connection_id),
                 event: HandlerIn::Subscribe {
                     topic_id: topic_id.clone(),
-                    sender: sender.clone(),
+                    subscription: subscription.clone(),
                 },
             });
         }
 
-        // `Sender::closed` borrows the sender, so the future owns a clone.
-        let watched = sender.clone();
+        let unsubscribed = subscription.closed();
         let watched_topic = topic_id.clone();
         self.unsubscriptions.push(Box::pin(async move {
-            watched.closed().await;
+            unsubscribed.await;
             watched_topic
         }));
-        self.subscribed_topics.insert(topic_id, sender);
+        self.subscribed_topics.insert(topic_id, subscription);
         Some(receiver)
     }
 
@@ -154,10 +187,10 @@ impl Behaviour {
     fn on_connection_established(&mut self, connection_id: ConnectionId, peer_id: PeerId) {
         self.connections.insert(connection_id, peer_id);
 
-        for (topic_id, sender) in &self.subscribed_topics {
+        for (topic_id, subscription) in &self.subscribed_topics {
             // The application unsubscribed, but `poll` has not forgotten the
             // topic yet.
-            if sender.is_closed() {
+            if subscription.is_closed() {
                 continue;
             }
             self.pending_events.push_back(ToSwarm::NotifyHandler {
@@ -165,7 +198,7 @@ impl Behaviour {
                 handler: NotifyHandler::One(connection_id),
                 event: HandlerIn::Subscribe {
                     topic_id: topic_id.clone(),
-                    sender: sender.clone(),
+                    subscription: subscription.clone(),
                 },
             });
         }
@@ -259,7 +292,7 @@ impl NetworkBehaviour for Behaviour {
             if self
                 .subscribed_topics
                 .get(&topic_id)
-                .is_some_and(Sender::is_closed)
+                .is_some_and(|subscription| subscription.is_closed())
             {
                 self.subscribed_topics.remove(&topic_id);
             }
@@ -279,13 +312,34 @@ impl NetworkBehaviour for Behaviour {
 
 #[cfg(test)]
 mod tests {
-    use std::task::{Context, Waker};
+    use std::{
+        convert::Infallible,
+        task::{Context, Waker},
+    };
 
+    use bytes::Bytes;
     use libp2p::Multiaddr;
 
     use super::*;
 
     const TOPIC: &[u8] = b"topic";
+
+    /// Leaves a field as its bytes.
+    struct Raw;
+
+    impl Decoder for Raw {
+        type Output = Bytes;
+        type Error = Infallible;
+
+        fn decode(&self, bytes: Bytes) -> Result<Bytes, Infallible> {
+            Ok(bytes)
+        }
+    }
+
+    /// Subscribes to [`TOPIC`].
+    fn subscribe(behaviour: &mut Behaviour) -> Option<Receiver<TopicEvent<Bytes, Bytes, Bytes>>> {
+        behaviour.subscribe(TOPIC.to_vec(), Raw, Raw, Raw, 65536)
+    }
 
     fn poll(behaviour: &mut Behaviour) -> Poll<ToSwarm<Event, HandlerIn>> {
         behaviour.poll(&mut Context::from_waker(Waker::noop()))
@@ -294,30 +348,30 @@ mod tests {
     #[test]
     fn dropping_receiver_unsubscribes() {
         let mut behaviour = Behaviour::new(Config::default());
-        let receiver = behaviour.subscribe(TOPIC.to_vec()).unwrap();
-        assert!(behaviour.subscribe(TOPIC.to_vec()).is_none());
+        let receiver = subscribe(&mut behaviour).unwrap();
+        assert!(subscribe(&mut behaviour).is_none());
 
         drop(receiver);
         assert!(poll(&mut behaviour).is_pending());
         assert!(behaviour.subscribed_topics.is_empty());
-        assert!(behaviour.subscribe(TOPIC.to_vec()).is_some());
+        assert!(subscribe(&mut behaviour).is_some());
     }
 
     #[test]
     fn subscribing_again_before_poll() {
         let mut behaviour = Behaviour::new(Config::default());
-        drop(behaviour.subscribe(TOPIC.to_vec()).unwrap());
-        let _receiver = behaviour.subscribe(TOPIC.to_vec()).unwrap();
+        drop(subscribe(&mut behaviour).unwrap());
+        let _receiver = subscribe(&mut behaviour).unwrap();
 
         // The dropped receiver does not end the new subscription.
         assert!(poll(&mut behaviour).is_pending());
-        assert!(behaviour.subscribe(TOPIC.to_vec()).is_none());
+        assert!(subscribe(&mut behaviour).is_none());
     }
 
     #[test]
     fn dropped_subscription_is_not_sent_to_new_connections() {
         let mut behaviour = Behaviour::new(Config::default());
-        drop(behaviour.subscribe(TOPIC.to_vec()).unwrap());
+        drop(subscribe(&mut behaviour).unwrap());
 
         // The connection is established before `poll` forgets the topic.
         behaviour.on_connection_established(ConnectionId::new_unchecked(0), PeerId::random());
@@ -340,7 +394,7 @@ mod tests {
             .unwrap();
 
         // No subscription is sent to the denied connection.
-        let _receiver = behaviour.subscribe(TOPIC.to_vec()).unwrap();
+        let _receiver = subscribe(&mut behaviour).unwrap();
         assert!(poll(&mut behaviour).is_pending());
     }
 }

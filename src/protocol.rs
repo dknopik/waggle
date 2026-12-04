@@ -24,35 +24,46 @@ pub(crate) mod proto {
     include!("waggle.pb.rs");
 }
 
-use std::iter;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    iter,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use asynchronous_codec::{Decoder, Encoder, Framed};
 use bytes::BytesMut;
-use futures::future::BoxFuture;
-use futures::{FutureExt, SinkExt, StreamExt};
-use libp2p::StreamProtocol;
-use libp2p::core::upgrade::{InboundUpgrade, OutboundUpgrade, UpgradeInfo};
-use libp2p::futures::{AsyncRead, AsyncWrite};
+use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture};
+use libp2p::{
+    StreamProtocol,
+    core::upgrade::{InboundUpgrade, OutboundUpgrade, UpgradeInfo},
+    futures::{AsyncRead, AsyncWrite},
+};
 
 use crate::protocol::proto::TopicSubscription;
 
 const WAGGLE_PROTOCL: &str = "/waggle/1.0";
 
+/// The maximum size in bytes of a protobuf message read from a stream the
+/// remote peer opened: its [`TopicSubscription`], the only message it is
+/// expected to send there.
+///
+/// What we read from the streams we opened is limited by the
+/// `max_protobuf_size` of the topic's subscription instead.
+const MAX_SUBSCRIPTION_SIZE: usize = 65536;
+
 /// Protocol upgrade. On negotiation, creates a framed
 /// substream for encoding and decoding protobuf messages.
 #[derive(Debug, Clone)]
 pub struct InboundProtocol {
-    max_protobuf_size: usize,
     max_open_streams: usize,
     current_open_streams: Arc<AtomicUsize>,
 }
 
 impl InboundProtocol {
-    pub(crate) fn new(max_protobuf_size: usize, max_open_streams: usize) -> Self {
+    pub(crate) fn new(max_open_streams: usize) -> Self {
         Self {
-            max_protobuf_size,
             max_open_streams,
             current_open_streams: Arc::new(AtomicUsize::new(0)),
         }
@@ -84,7 +95,7 @@ where
         let current_open_streams = self.current_open_streams.clone();
         let max_open_streams = self.max_open_streams;
         async move {
-            let mut framed = Framed::new(stream, SubscriptionCodec::new(self.max_protobuf_size));
+            let mut framed = Framed::new(stream, SubscriptionCodec::new(MAX_SUBSCRIPTION_SIZE));
             let subscription = framed.next().await.ok_or(Error::ClosedStream)??;
             let parts = framed.into_parts().map_codec(Into::into);
             let framed = Framed::from_parts(parts);
@@ -101,6 +112,8 @@ where
 
 #[derive(Debug)]
 pub struct OutboundProtocol {
+    /// The maximum size in bytes of a protobuf message read from the stream:
+    /// the limit the topic was subscribed with.
     pub(crate) max_protobuf_size: usize,
     pub(crate) topic_id: Vec<u8>,
 }

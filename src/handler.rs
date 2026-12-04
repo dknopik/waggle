@@ -21,10 +21,11 @@
 use std::{
     collections::{HashSet, VecDeque},
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
-use async_channel::{Sender, bounded};
+use async_channel::bounded;
 use bytes::Bytes;
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use libp2p::{
@@ -41,8 +42,9 @@ use libp2p::{
 pub use crate::substream::PieceSender;
 use crate::{
     config::Config,
+    decoder::DecodedPieces,
     protocol::{InboundProtocol, OutboundProtocol, proto},
-    substream::{Inbound, Outbound},
+    substream::{Inbound, OutboundStream, Subscription},
 };
 
 /// Instructions from the behaviour to the handler for managing topic streams.
@@ -50,12 +52,12 @@ use crate::{
 pub enum HandlerIn {
     /// Subscribe to a topic on this connection.
     ///
-    /// `sender` is a clone of the sending half of the topic's channel; the
-    /// subscription stream delivers its [`TopicEvent`]s on it, and closes
-    /// when the channel closes.
+    /// `subscription` holds the topic's decoders and the sending half of its
+    /// channel; the subscription stream delivers its [`TopicEvent`]s on it,
+    /// and closes when the channel closes.
     Subscribe {
         topic_id: Vec<u8>,
-        sender: Sender<TopicEvent>,
+        subscription: Arc<dyn Subscription>,
     },
 }
 
@@ -103,8 +105,11 @@ impl Future for Delivery {
 /// Each of our subscription streams, one per connection to a peer, delivers
 /// an `Opened`, then the pieces the peer sends on the topic, then a
 /// `Closed`.
+///
+/// `I`, `M` and `P` are the outputs of the [`Decoder`](crate::decoder::Decoder)s
+/// the topic was subscribed with: the decoded object id, metadata and pieces.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TopicEvent {
+pub enum TopicEvent<I, M, P> {
     /// Our subscription stream to a peer was established.
     Opened {
         /// The peer we subscribed to.
@@ -118,11 +123,12 @@ pub enum TopicEvent {
         peer_id: PeerId,
         /// The connection the stream is on.
         connection_id: ConnectionId,
-        /// The pieces.
-        pieces: ObjectPieces,
+        /// The pieces, decoded by the connection's handler.
+        pieces: DecodedPieces<I, M, P>,
     },
-    /// Our subscription stream to a peer ended: the peer closed it, the
-    /// stream failed, or the connection closed. No more pieces arrive on it.
+    /// Our subscription stream to a peer ended: the peer closed it or sent
+    /// an invalid message, the stream failed, or the connection closed. No
+    /// more pieces arrive on it.
     Closed {
         /// The peer we subscribed to.
         peer_id: PeerId,
@@ -131,7 +137,7 @@ pub enum TopicEvent {
     },
 }
 
-/// A set of object pieces of one object, exchanged with a peer on a topic.
+/// A set of object pieces of one object, sent to a peer on a topic.
 ///
 /// The fields are [`Bytes`], so cloning them does not copy their content:
 /// what is sent to several peers can be queued for each of them without
@@ -141,16 +147,6 @@ pub struct ObjectPieces {
     pub object_id: Bytes,
     pub metadata: Option<Bytes>,
     pub pieces: Option<Bytes>,
-}
-
-impl From<proto::ObjectPieces> for ObjectPieces {
-    fn from(message: proto::ObjectPieces) -> Self {
-        Self {
-            object_id: message.object_id,
-            metadata: message.pieces_metadata,
-            pieces: message.pieces,
-        }
-    }
 }
 
 impl From<ObjectPieces> for proto::ObjectPieces {
@@ -171,7 +167,7 @@ impl From<ObjectPieces> for proto::ObjectPieces {
 /// channel handed to the application. Delivers events to the behaviour and
 /// enforces the inbound stream limit.
 pub struct Handler {
-    /// Configuration for limits, queue sizes, and wire sizes.
+    /// Configuration for limits, queue sizes, and whitelist.
     config: Config,
     /// The remote peer of the connection.
     peer_id: PeerId,
@@ -180,26 +176,24 @@ pub struct Handler {
     /// Negotiates inbound substreams and enforces the inbound stream limit.
     inbound_protocol: InboundProtocol,
     /// The receive streams of the topics we subscribed to on this connection.
-    outbound_substreams: FuturesUnordered<Outbound>,
+    outbound_substreams: FuturesUnordered<Box<dyn OutboundStream>>,
     /// The topics the remote peer subscribed to on this connection.
     inbound_subscriptions: HashSet<Vec<u8>>,
     /// The send streams for the topics the remote peer subscribed to.
     inbound_substreams: FuturesUnordered<Inbound>,
     /// The connection events to deliver to the swarm, drained in `poll`.
-    pending_events: VecDeque<ConnectionHandlerEvent<OutboundProtocol, Sender<TopicEvent>, Event>>,
+    pending_events:
+        VecDeque<ConnectionHandlerEvent<OutboundProtocol, Arc<dyn Subscription>, Event>>,
 }
 
 impl Handler {
     /// Creates a new `Handler` for the connection `connection_id` to
     /// `peer_id`.
     ///
-    /// `config` holds the limits, queue sizes, and wire sizes.
+    /// `config` holds the limits, queue sizes, and whitelist.
     pub(crate) fn new(config: Config, peer_id: PeerId, connection_id: ConnectionId) -> Self {
         Self {
-            inbound_protocol: InboundProtocol::new(
-                config.max_protobuf_size(),
-                config.max_topic_subscription(),
-            ),
+            inbound_protocol: InboundProtocol::new(config.max_topic_subscription()),
             config,
             peer_id,
             connection_id,
@@ -217,7 +211,7 @@ impl ConnectionHandler for Handler {
     type InboundProtocol = InboundProtocol;
     type OutboundProtocol = OutboundProtocol;
     type InboundOpenInfo = ();
-    type OutboundOpenInfo = Sender<TopicEvent>;
+    type OutboundOpenInfo = Arc<dyn Subscription>;
 
     fn listen_protocol(&self) -> SubstreamProtocol<Self::InboundProtocol> {
         SubstreamProtocol::new(self.inbound_protocol.clone(), ())
@@ -225,15 +219,18 @@ impl ConnectionHandler for Handler {
 
     fn on_behaviour_event(&mut self, hin: HandlerIn) {
         match hin {
-            HandlerIn::Subscribe { topic_id, sender } => {
+            HandlerIn::Subscribe {
+                topic_id,
+                subscription,
+            } => {
                 self.pending_events
                     .push_back(ConnectionHandlerEvent::OutboundSubstreamRequest {
                         protocol: SubstreamProtocol::new(
                             OutboundProtocol {
-                                max_protobuf_size: self.config.max_protobuf_size(),
+                                max_protobuf_size: subscription.max_protobuf_size(),
                                 topic_id,
                             },
-                            sender,
+                            subscription,
                         ),
                     });
             }
@@ -243,8 +240,9 @@ impl ConnectionHandler for Handler {
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<ConnectionHandlerEvent<Self::OutboundProtocol, Sender<TopicEvent>, Self::ToBehaviour>>
-    {
+    ) -> Poll<
+        ConnectionHandlerEvent<Self::OutboundProtocol, Arc<dyn Subscription>, Self::ToBehaviour>,
+    > {
         // Process the pending events first.
         if let Some(event) = self.pending_events.pop_front() {
             return Poll::Ready(event);
@@ -281,7 +279,7 @@ impl ConnectionHandler for Handler {
         self.pending_events.extend(
             std::mem::take(&mut self.outbound_substreams)
                 .into_iter()
-                .filter_map(Outbound::into_delivery)
+                .filter_map(OutboundStream::into_delivery)
                 .map(|delivery| {
                     ConnectionHandlerEvent::NotifyBehaviour(Event::Undelivered(delivery))
                 }),
@@ -346,18 +344,17 @@ impl ConnectionHandler for Handler {
             }
             ConnectionEvent::FullyNegotiatedOutbound(FullyNegotiatedOutbound {
                 protocol: (topic_id, substream),
-                info: sender,
+                info: subscription,
             }) => {
-                // We subscribed to this topic: forward what we receive on the
-                // stream to the topic's channel. If the topic was
-                // unsubscribed in the meantime, the channel is closed and the
-                // stream closes right away.
-                self.outbound_substreams.push(Outbound::new(
+                // We subscribed to this topic: decode what we receive on the
+                // stream and forward it to the topic's channel. If the topic
+                // was unsubscribed in the meantime, the channel is closed and
+                // the stream closes right away.
+                self.outbound_substreams.push(subscription.open(
                     topic_id,
                     self.peer_id,
                     self.connection_id,
                     substream,
-                    sender,
                 ));
             }
             ConnectionEvent::DialUpgradeError(DialUpgradeError {

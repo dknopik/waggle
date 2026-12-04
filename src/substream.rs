@@ -20,6 +20,7 @@
 use std::{
     future::Future,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -29,26 +30,158 @@ use futures::{AsyncWriteExt, Sink, Stream, StreamExt, future::BoxFuture};
 use libp2p::{PeerId, Stream as Libp2pStream, swarm::ConnectionId};
 
 use crate::{
+    decoder::{DecodedPieces, Decoder},
     handler::{Delivery, ObjectPieces, TopicEvent},
-    protocol::PieceCodec,
+    protocol::{PieceCodec, proto},
 };
+
+/// The events on the channel of a topic subscribed with the decoders `I`,
+/// `M` and `P`.
+type Event<I, M, P> =
+    TopicEvent<<I as Decoder>::Output, <M as Decoder>::Output, <P as Decoder>::Output>;
+
+/// The pieces the decoders `I`, `M` and `P` decode.
+type Pieces<I, M, P> =
+    DecodedPieces<<I as Decoder>::Output, <M as Decoder>::Output, <P as Decoder>::Output>;
+
+/// A topic we subscribed to, without the types of its decoders: the
+/// behaviour and the handlers hold the subscriptions to all topics alike.
+pub trait Subscription: Send + Sync {
+    /// The maximum size in bytes of a protobuf message received on the
+    /// topic.
+    fn max_protobuf_size(&self) -> usize;
+
+    /// Whether the topic's channel closed: the application dropped the
+    /// receiver, unsubscribing from the topic.
+    fn is_closed(&self) -> bool;
+
+    /// Resolves when the topic's channel closes.
+    fn closed(&self) -> BoxFuture<'static, ()>;
+
+    /// Wires a subscription stream of the topic to the topic's channel.
+    ///
+    /// `framed` is the negotiated subscription stream to `peer_id` on
+    /// `connection_id`.
+    fn open(
+        self: Arc<Self>,
+        topic: Vec<u8>,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        framed: Framed<Libp2pStream, PieceCodec>,
+    ) -> Box<dyn OutboundStream>;
+}
+
+impl std::fmt::Debug for dyn Subscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Subscription")
+            .field("max_protobuf_size", &self.max_protobuf_size())
+            .field("closed", &self.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The sending half of the channel of a topic we subscribed to, with what
+/// the topic was subscribed with: the decoders of the fields of its pieces,
+/// and the limit on the size of its messages.
+pub struct TopicChannel<I: Decoder, M: Decoder, P: Decoder> {
+    object_id_decoder: I,
+    metadata_decoder: M,
+    pieces_decoder: P,
+    max_protobuf_size: usize,
+    sender: Sender<Event<I, M, P>>,
+}
+
+impl<I: Decoder, M: Decoder, P: Decoder> TopicChannel<I, M, P> {
+    pub(crate) fn new(
+        object_id_decoder: I,
+        metadata_decoder: M,
+        pieces_decoder: P,
+        max_protobuf_size: usize,
+        sender: Sender<Event<I, M, P>>,
+    ) -> Self {
+        Self {
+            object_id_decoder,
+            metadata_decoder,
+            pieces_decoder,
+            max_protobuf_size,
+            sender,
+        }
+    }
+
+    /// Decodes the fields of `message`, or returns why one of them is
+    /// invalid.
+    fn decode(&self, message: proto::ObjectPieces) -> Result<Pieces<I, M, P>, String> {
+        Ok(DecodedPieces {
+            object_id: self
+                .object_id_decoder
+                .decode(message.object_id)
+                .map_err(|err| format!("invalid object id: {err}"))?,
+            metadata: message
+                .pieces_metadata
+                .map(|bytes| self.metadata_decoder.decode(bytes))
+                .transpose()
+                .map_err(|err| format!("invalid metadata: {err}"))?,
+            pieces: message
+                .pieces
+                .map(|bytes| self.pieces_decoder.decode(bytes))
+                .transpose()
+                .map_err(|err| format!("invalid pieces: {err}"))?,
+        })
+    }
+}
+
+impl<I: Decoder, M: Decoder, P: Decoder> Subscription for TopicChannel<I, M, P> {
+    fn max_protobuf_size(&self) -> usize {
+        self.max_protobuf_size
+    }
+
+    fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
+    fn closed(&self) -> BoxFuture<'static, ()> {
+        // `Sender::closed` borrows the sender, so the future owns a clone.
+        let sender = self.sender.clone();
+        Box::pin(async move { sender.closed().await })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        topic: Vec<u8>,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        framed: Framed<Libp2pStream, PieceCodec>,
+    ) -> Box<dyn OutboundStream> {
+        Box::new(Outbound::new(topic, peer_id, connection_id, framed, self))
+    }
+}
+
+/// An [`Outbound`] stream, without the types of its topic's decoders.
+pub trait OutboundStream: Future<Output = ()> + Send + Unpin {
+    /// Ends the stream with its connection.
+    ///
+    /// Returns the delivery of the events the application is still owed: the
+    /// message waiting for room, and the `Closed` if the stream had not ended
+    /// yet.
+    fn into_delivery(self: Box<Self>) -> Option<Delivery>;
+}
 
 /// A per-topic outbound subscription stream.
 ///
-/// Forwards the pieces of one topic read from our subscription stream to the
-/// topic's channel, between a [`TopicEvent::Opened`] and a
-/// [`TopicEvent::Closed`]. Stops reading while a message waits for room in
-/// the channel. Completes once the stream ended and the `Closed` was
+/// Decodes the pieces of one topic read from our subscription stream and
+/// forwards them to the topic's channel, between a [`TopicEvent::Opened`]
+/// and a [`TopicEvent::Closed`]. Stops reading while a message waits for
+/// room in the channel. Completes once the stream ended and the `Closed` was
 /// delivered, or once the channel closed and the stream with it: the
 /// application dropped the receiver, unsubscribing from the topic.
-pub struct Outbound {
+pub struct Outbound<I: Decoder, M: Decoder, P: Decoder> {
     topic: Vec<u8>,
     /// The remote peer of the stream.
     peer_id: PeerId,
     /// The connection the stream is on.
     connection_id: ConnectionId,
-    /// The sending half of the topic's channel.
-    sender: Sender<TopicEvent>,
+    /// The topic's decoders, and the sending half of its channel.
+    channel: Arc<TopicChannel<I, M, P>>,
     /// Resolves when the channel closes.
     unsubscribed: BoxFuture<'static, ()>,
     /// The message waiting for room in the channel. Resolves to `false` when
@@ -57,40 +190,38 @@ pub struct Outbound {
     state: OutboundState,
 }
 
-impl std::fmt::Debug for Outbound {
+impl<I: Decoder, M: Decoder, P: Decoder> std::fmt::Debug for Outbound<I, M, P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Outbound")
             .field("topic", &self.topic)
             .field("peer_id", &self.peer_id)
             .field("connection_id", &self.connection_id)
-            .field("sender", &self.sender)
+            .field("sender", &self.channel.sender)
             .field("delivering", &self.delivery.is_some())
             .field("state", &self.state)
             .finish_non_exhaustive()
     }
 }
 
-impl Outbound {
+impl<I: Decoder, M: Decoder, P: Decoder> Outbound<I, M, P> {
     /// Creates a new `Outbound` stream for a topic.
     ///
     /// `framed` is the negotiated subscription stream to `peer_id` on
-    /// `connection_id`. `sender` is a clone of the sending half of the
-    /// topic's channel; the stream closes when the channel closes.
-    pub(crate) fn new(
+    /// `connection_id`. `channel` holds the topic's decoders and the sending
+    /// half of its channel; the stream closes when the channel closes.
+    fn new(
         topic: Vec<u8>,
         peer_id: PeerId,
         connection_id: ConnectionId,
         framed: Framed<Libp2pStream, PieceCodec>,
-        sender: Sender<TopicEvent>,
+        channel: Arc<TopicChannel<I, M, P>>,
     ) -> Self {
-        // `Sender::closed` borrows the sender, so the future owns a clone.
-        let watched = sender.clone();
         let mut outbound = Self {
             topic,
             peer_id,
             connection_id,
-            sender,
-            unsubscribed: Box::pin(async move { watched.closed().await }),
+            unsubscribed: channel.closed(),
+            channel,
             delivery: None,
             state: OutboundState::Active(framed),
         };
@@ -103,12 +234,12 @@ impl Outbound {
 
     /// Delivers `event` on the topic's channel, or keeps it until the channel
     /// has room.
-    fn deliver(&mut self, event: TopicEvent) {
-        match self.sender.try_send(event) {
+    fn deliver(&mut self, event: Event<I, M, P>) {
+        match self.channel.sender.try_send(event) {
             Ok(()) => {}
             // Stop reading until the application makes room.
             Err(TrySendError::Full(event)) => {
-                let sender = self.sender.clone();
+                let sender = self.channel.sender.clone();
                 self.delivery = Some(Box::pin(async move { sender.send(event).await.is_ok() }));
             }
             Err(TrySendError::Closed(_)) => self.unsubscribe(),
@@ -139,23 +270,26 @@ impl Outbound {
             state => state,
         };
     }
+}
 
-    /// Ends the stream with its connection.
-    ///
-    /// Returns the delivery of the events the application is still owed: the
-    /// message waiting for room, and the `Closed` if the stream had not ended
-    /// yet.
-    pub(crate) fn into_delivery(self) -> Option<Delivery> {
-        if self.sender.is_closed() {
+impl<I: Decoder, M: Decoder, P: Decoder> OutboundStream for Outbound<I, M, P> {
+    fn into_delivery(self: Box<Self>) -> Option<Delivery> {
+        let Self {
+            peer_id,
+            connection_id,
+            channel,
+            delivery,
+            state,
+            ..
+        } = *self;
+        if channel.sender.is_closed() {
             return None;
         }
-        let closed = matches!(self.state, OutboundState::Active(_)).then_some(TopicEvent::Closed {
-            peer_id: self.peer_id,
-            connection_id: self.connection_id,
-        });
-        let Self {
-            sender, delivery, ..
-        } = self;
+        let closed: Option<Event<I, M, P>> =
+            matches!(state, OutboundState::Active(_)).then_some(TopicEvent::Closed {
+                peer_id,
+                connection_id,
+            });
         if delivery.is_none() && closed.is_none() {
             return None;
         }
@@ -166,7 +300,7 @@ impl Outbound {
                 return;
             }
             if let Some(closed) = closed {
-                let _ = sender.send(closed).await;
+                let _ = channel.sender.send(closed).await;
             }
         })))
     }
@@ -200,7 +334,7 @@ impl std::fmt::Debug for OutboundState {
     }
 }
 
-impl Future for Outbound {
+impl<I: Decoder, M: Decoder, P: Decoder> Future for Outbound<I, M, P> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -230,11 +364,18 @@ impl Future for Outbound {
                     }
 
                     match framed.poll_next_unpin(cx) {
-                        Poll::Ready(Some(Ok(pieces))) => this.deliver(TopicEvent::Pieces {
-                            peer_id: this.peer_id,
-                            connection_id: this.connection_id,
-                            pieces: pieces.into(),
-                        }),
+                        Poll::Ready(Some(Ok(message))) => match this.channel.decode(message) {
+                            Ok(pieces) => this.deliver(TopicEvent::Pieces {
+                                peer_id: this.peer_id,
+                                connection_id: this.connection_id,
+                                pieces,
+                            }),
+                            Err(err) => {
+                                // TODO: Report a protocol violation when data is invalid?
+                                tracing::debug!("Failed to decode piece: {err}");
+                                this.end();
+                            }
+                        },
                         Poll::Ready(Some(Err(err))) => {
                             // TODO: Report a protocol violation when data is invalid?
                             tracing::debug!("Failed to decode piece: {err}");

@@ -2,9 +2,10 @@
 //! memory transport, exchanging pieces on the channels handed to the
 //! application.
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{array::TryFromSliceError, convert::Infallible, num::NonZeroUsize, time::Duration};
 
 use async_channel::{Receiver, Sender, TrySendError};
+use bytes::Bytes;
 use futures::StreamExt;
 use libp2p::{
     Multiaddr, PeerId, Swarm, SwarmBuilder,
@@ -16,17 +17,55 @@ use libp2p::{
 use waggle::{
     behaviour::{Behaviour, Event},
     config::Config,
+    decoder::{DecodedPieces, Decoder},
     handler::{ObjectPieces, PieceSender, TopicEvent},
 };
 
 const TOPIC: &[u8] = b"topic";
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// The limit the nodes subscribe to [`TOPIC`] with, unless the test sets
+/// another.
+const MAX_PROTOBUF_SIZE: usize = 64 * 1024;
+
+/// Leaves a field as its bytes. Decodes the object ids and the pieces.
+struct Raw;
+
+impl Decoder for Raw {
+    type Output = Bytes;
+    type Error = Infallible;
+
+    fn decode(&self, bytes: Bytes) -> Result<Bytes, Infallible> {
+        Ok(bytes)
+    }
+}
+
+/// Decodes a big-endian `u16`, of exactly two bytes. Decodes the metadata.
+struct BigEndian;
+
+impl Decoder for BigEndian {
+    type Output = u16;
+    type Error = TryFromSliceError;
+
+    fn decode(&self, bytes: Bytes) -> Result<u16, TryFromSliceError> {
+        bytes.as_ref().try_into().map(u16::from_be_bytes)
+    }
+}
+
+/// The pieces the nodes receive on [`TOPIC`].
+type Decoded = DecodedPieces<Bytes, u16, Bytes>;
+/// The events on the channel of [`TOPIC`].
+type Topic = TopicEvent<Bytes, u16, Bytes>;
+
+/// Subscribes to [`TOPIC`], limiting its messages to `max_protobuf_size`.
+fn subscribe(behaviour: &mut Behaviour, max_protobuf_size: usize) -> Option<Receiver<Topic>> {
+    behaviour.subscribe(TOPIC.to_vec(), Raw, BigEndian, Raw, max_protobuf_size)
+}
 
 /// Instructions for a node's swarm task.
 enum Command {
     Dial(Multiaddr),
     /// Subscribes to [`TOPIC`], replying with the topic's receiver.
-    Subscribe(Sender<Receiver<TopicEvent>>),
+    Subscribe(Sender<Receiver<Topic>>),
     Disconnect(PeerId),
 }
 
@@ -38,11 +77,17 @@ struct Node {
     commands: Sender<Command>,
     events: Receiver<Event>,
     /// The receiver of [`TOPIC`]'s events, until the test unsubscribes.
-    topic: Option<Receiver<TopicEvent>>,
+    topic: Option<Receiver<Topic>>,
 }
 
 impl Node {
     fn spawn(config: Config) -> Self {
+        Self::spawn_with_limit(config, MAX_PROTOBUF_SIZE)
+    }
+
+    /// Spawns a node that limits the messages it receives on [`TOPIC`] to
+    /// `max_protobuf_size`.
+    fn spawn_with_limit(config: Config, max_protobuf_size: usize) -> Self {
         let mut swarm: Swarm<Behaviour> = SwarmBuilder::with_new_identity()
             .with_tokio()
             .with_other_transport(|key| {
@@ -63,7 +108,7 @@ impl Node {
             .parse()
             .unwrap();
         swarm.listen_on(addr.clone()).unwrap();
-        let topic = swarm.behaviour_mut().subscribe(TOPIC.to_vec());
+        let topic = subscribe(swarm.behaviour_mut(), max_protobuf_size);
 
         let (commands, command_rx) = async_channel::unbounded();
         let (event_tx, events) = async_channel::unbounded();
@@ -73,7 +118,7 @@ impl Node {
                     command = command_rx.recv() => match command {
                         Ok(Command::Dial(addr)) => swarm.dial(addr).unwrap(),
                         Ok(Command::Subscribe(reply)) => {
-                            let topic = swarm.behaviour_mut().subscribe(TOPIC.to_vec());
+                            let topic = subscribe(swarm.behaviour_mut(), max_protobuf_size);
                             let _ = reply.try_send(topic.expect("already subscribed"));
                         }
                         Ok(Command::Disconnect(peer_id)) => {
@@ -116,7 +161,7 @@ impl Node {
     }
 
     /// The receiver of [`TOPIC`]'s events.
-    fn topic(&self) -> &Receiver<TopicEvent> {
+    fn topic(&self) -> &Receiver<Topic> {
         self.topic.as_ref().expect("not subscribed")
     }
 
@@ -129,7 +174,7 @@ impl Node {
     }
 
     /// Waits for the next event on [`TOPIC`].
-    async fn next_topic_event(&self) -> TopicEvent {
+    async fn next_topic_event(&self) -> Topic {
         tokio::time::timeout(TIMEOUT, self.topic().recv())
             .await
             .expect("timed out waiting for a topic event")
@@ -188,7 +233,7 @@ impl Node {
     }
 
     /// Waits for the next pieces from `peer`.
-    async fn recv(&self, peer: PeerId) -> ObjectPieces {
+    async fn recv(&self, peer: PeerId) -> Decoded {
         match self.next_topic_event().await {
             TopicEvent::Pieces {
                 peer_id, pieces, ..
@@ -228,10 +273,28 @@ fn pieces(i: u8) -> ObjectPieces {
     }
 }
 
+/// What a node receives when sent `pieces(i)`.
+fn decoded(i: u8) -> Decoded {
+    DecodedPieces {
+        object_id: vec![i].into(),
+        metadata: Some(u16::from_be_bytes([i, i])),
+        pieces: Some(vec![i; 3].into()),
+    }
+}
+
 /// Pieces with a 32 KiB payload, so a few of them fill the transport's
 /// buffers.
 fn large_pieces(i: u32) -> ObjectPieces {
     ObjectPieces {
+        object_id: i.to_be_bytes().to_vec().into(),
+        metadata: None,
+        pieces: Some(vec![0; 32 * 1024].into()),
+    }
+}
+
+/// What a node receives when sent `large_pieces(i)`.
+fn large_decoded(i: u32) -> Decoded {
+    DecodedPieces {
         object_id: i.to_be_bytes().to_vec().into(),
         metadata: None,
         pieces: Some(vec![0; 32 * 1024].into()),
@@ -245,9 +308,9 @@ async fn pieces_flow_both_ways() {
     let (a_b, b_a) = connect(&a, &b).await;
 
     a_b.try_send(pieces(1)).unwrap();
-    assert_eq!(b.recv(a.peer_id).await, pieces(1));
+    assert_eq!(b.recv(a.peer_id).await, decoded(1));
     b_a.try_send(pieces(2)).unwrap();
-    assert_eq!(a.recv(b.peer_id).await, pieces(2));
+    assert_eq!(a.recv(b.peer_id).await, decoded(2));
 
     a.no_event().await;
     b.no_event().await;
@@ -262,9 +325,9 @@ async fn pieces_from_all_peers_share_the_receiver() {
     let (_a_c, c_a) = connect(&a, &c).await;
 
     b_a.try_send(pieces(1)).unwrap();
-    assert_eq!(a.recv(b.peer_id).await, pieces(1));
+    assert_eq!(a.recv(b.peer_id).await, decoded(1));
     c_a.try_send(pieces(2)).unwrap();
-    assert_eq!(a.recv(c.peer_id).await, pieces(2));
+    assert_eq!(a.recv(c.peer_id).await, decoded(2));
 }
 
 #[tokio::test]
@@ -301,7 +364,7 @@ async fn full_receive_queue_pauses_reading() {
 
     // Draining the queue resumes reading, without losing pieces.
     for i in 0..sent {
-        assert_eq!(b.recv(a.peer_id).await, large_pieces(i));
+        assert_eq!(b.recv(a.peer_id).await, large_decoded(i));
     }
 }
 
@@ -320,12 +383,12 @@ async fn send_queue_limit() {
         Err(TrySendError::Full(_))
     ));
     for i in 0..3 {
-        assert_eq!(b.recv(a.peer_id).await, pieces(i));
+        assert_eq!(b.recv(a.peer_id).await, decoded(i));
     }
 
     // The writer made room as it drained the queue.
     a_b.try_send(pieces(4)).unwrap();
-    assert_eq!(b.recv(a.peer_id).await, pieces(4));
+    assert_eq!(b.recv(a.peer_id).await, decoded(4));
 }
 
 #[tokio::test]
@@ -343,7 +406,7 @@ async fn dropping_receiver_unsubscribes() {
 
     // A's subscription to B is untouched.
     b_a.try_send(pieces(1)).unwrap();
-    assert_eq!(a.recv(b.peer_id).await, pieces(1));
+    assert_eq!(a.recv(b.peer_id).await, decoded(1));
 }
 
 #[tokio::test]
@@ -360,7 +423,7 @@ async fn subscribing_again_after_dropping_receiver() {
     let a_b = a.subscribed(b.peer_id).await;
     b.opened(a.peer_id).await;
     a_b.try_send(pieces(0)).unwrap();
-    assert_eq!(b.recv(a.peer_id).await, pieces(0));
+    assert_eq!(b.recv(a.peer_id).await, decoded(0));
 }
 
 #[tokio::test]
@@ -374,7 +437,7 @@ async fn dropping_sender_ends_subscription() {
     a_b.try_send(pieces(0)).unwrap();
     drop(a_b);
     a.unsubscribed(b.peer_id).await;
-    assert_eq!(b.recv(a.peer_id).await, pieces(0));
+    assert_eq!(b.recv(a.peer_id).await, decoded(0));
     b.closed(a.peer_id).await;
 }
 
@@ -427,7 +490,50 @@ async fn connection_close_delivers_waiting_pieces() {
     a.unsubscribed(b.peer_id).await;
     a.closed(b.peer_id).await;
 
-    assert_eq!(b.recv(a.peer_id).await, pieces(0));
-    assert_eq!(b.recv(a.peer_id).await, pieces(1));
+    assert_eq!(b.recv(a.peer_id).await, decoded(0));
+    assert_eq!(b.recv(a.peer_id).await, decoded(1));
     b.closed(a.peer_id).await;
+}
+
+#[tokio::test]
+async fn invalid_field_ends_subscription_stream() {
+    let a = Node::spawn(Config::default());
+    let b = Node::spawn(Config::default());
+    let (a_b, b_a) = connect(&a, &b).await;
+
+    // The metadata is not the two bytes of a `u16`: B does not deliver the
+    // pieces, and closes the stream they arrived on.
+    a_b.try_send(ObjectPieces {
+        metadata: Some(vec![0; 3].into()),
+        ..pieces(0)
+    })
+    .unwrap();
+    b.closed(a.peer_id).await;
+    a.unsubscribed(b.peer_id).await;
+
+    // A's subscription to B is untouched.
+    b_a.try_send(pieces(1)).unwrap();
+    assert_eq!(a.recv(b.peer_id).await, decoded(1));
+    b.no_event().await;
+}
+
+#[tokio::test]
+async fn subscription_limits_protobuf_size() {
+    let a = Node::spawn(Config::default());
+    let b = Node::spawn_with_limit(Config::default(), 1024);
+    let (a_b, b_a) = connect(&a, &b).await;
+
+    // Within B's limit.
+    a_b.try_send(pieces(0)).unwrap();
+    assert_eq!(b.recv(a.peer_id).await, decoded(0));
+
+    // A subscribed with a larger limit, which B's does not lower.
+    b_a.try_send(large_pieces(1)).unwrap();
+    assert_eq!(a.recv(b.peer_id).await, large_decoded(1));
+
+    // Over B's limit: B closes the stream.
+    a_b.try_send(large_pieces(2)).unwrap();
+    b.closed(a.peer_id).await;
+    a.unsubscribed(b.peer_id).await;
+    b.no_event().await;
 }

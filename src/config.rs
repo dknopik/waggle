@@ -26,7 +26,6 @@ pub struct Config {
     max_send_queue_limit: NonZeroUsize,
     max_receive_queue_len: NonZeroUsize,
     max_topic_subscription: usize,
-    max_protobuf_size: usize,
     pub(crate) topic_whitelist: Option<Arc<HashSet<Vec<u8>>>>,
 }
 
@@ -82,19 +81,6 @@ impl Config {
         self
     }
 
-    /// The maximum size in bytes of a single protobuf message on the wire.
-    ///
-    /// Defaults to 65536 (64 KB).
-    pub fn max_protobuf_size(&self) -> usize {
-        self.max_protobuf_size
-    }
-
-    /// Sets the maximum size in bytes of a single protobuf message on the wire.
-    pub fn set_max_protobuf_size(mut self, value: usize) -> Self {
-        self.max_protobuf_size = value;
-        self
-    }
-
     /// The topic subscription whitelist.
     ///
     /// When it is `None`, all topic subscriptions are accepted.
@@ -116,7 +102,6 @@ impl Default for Config {
             max_receive_queue_len: NonZeroUsize::new(100).expect("100 is non-zero"),
             max_topic_subscription: 50,
             topic_whitelist: None,
-            max_protobuf_size: 65536,
         }
     }
 }
