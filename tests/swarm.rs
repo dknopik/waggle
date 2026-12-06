@@ -476,3 +476,91 @@ async fn connection_close_delivers_waiting_pieces() {
     assert_eq!(b.recv(a.peer_id).await, pieces(1));
     b.closed(a.peer_id).await;
 }
+
+#[tokio::test]
+async fn selected_io_includes_subscriptions_and_owned_piece_frames_in_both_roles() {
+    use libp2p::core::protocol_io::{ObjectBytes, ObjectKey, ObjectPath, Observe, Observer};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+
+    #[derive(Default)]
+    struct Counts {
+        rx: AtomicUsize,
+        tx: AtomicUsize,
+        frames: Mutex<Vec<(Vec<u8>, ObjectBytes)>>,
+    }
+
+    impl Observe for Counts {
+        fn received(&self, bytes: usize) {
+            self.rx.fetch_add(bytes, Relaxed);
+        }
+
+        fn transmitted(&self, bytes: usize) {
+            self.tx.fetch_add(bytes, Relaxed);
+        }
+
+        fn observes_object(&self, path: ObjectPath, topic: &[u8]) -> bool {
+            path == ObjectPath::WagglePiece && topic == TOPIC
+        }
+
+        fn transmitted_object(&self, key: &ObjectKey, bytes: ObjectBytes) {
+            assert_eq!(key.topic(), TOPIC);
+            self.frames.lock().unwrap().push((key.id().to_vec(), bytes));
+        }
+
+        fn unresolved_object(&self, _: usize) {
+            panic!("test frames have known owners");
+        }
+    }
+
+    let a_io = Arc::new(Counts::default());
+    let b_io = Arc::new(Counts::default());
+    let a = Node::spawn(Config::default().set_protocol_io_observer(Observer(a_io.clone())));
+    let b = Node::spawn(Config::default().set_protocol_io_observer(Observer(b_io.clone())));
+    let (a_b, b_a) = connect(&a, &b).await;
+    let subscription_bytes = TOPIC.len() + 3; // Framing, field key and field length.
+    for io in [&a_io, &b_io] {
+        assert_eq!(io.tx.load(Relaxed), subscription_bytes);
+        assert_eq!(io.rx.load(Relaxed), subscription_bytes);
+        assert!(io.frames.lock().unwrap().is_empty());
+    }
+
+    let combined = pieces(7);
+    let metadata_only = ObjectPieces {
+        object_id: vec![9, 8].into(),
+        metadata: Some(vec![1].into()),
+        pieces: None,
+    };
+    a_b.try_send(combined.clone()).unwrap();
+    b_a.try_send(metadata_only.clone()).unwrap();
+    assert_eq!(b.recv(a.peer_id).await, combined);
+    assert_eq!(a.recv(b.peer_id).await, metadata_only);
+    assert_eq!(
+        *a_io.frames.lock().unwrap(),
+        [(
+            vec![7],
+            ObjectBytes {
+                data: 3,
+                control: 3,
+                framing: 7
+            }
+        )],
+    );
+    assert_eq!(
+        *b_io.frames.lock().unwrap(),
+        [(
+            vec![9, 8],
+            ObjectBytes {
+                data: 0,
+                control: 3,
+                framing: 5
+            }
+        )],
+    );
+    assert_eq!(a_io.tx.load(Relaxed), subscription_bytes + 13);
+    assert_eq!(b_io.tx.load(Relaxed), subscription_bytes + 8);
+    assert_eq!(a_io.rx.load(Relaxed), subscription_bytes + 8);
+    assert_eq!(b_io.rx.load(Relaxed), subscription_bytes + 13);
+}

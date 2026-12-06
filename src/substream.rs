@@ -24,14 +24,13 @@ use std::{
 };
 
 use async_channel::{Receiver, Sender, TrySendError};
-use asynchronous_codec::Framed;
 use futures::{AsyncWriteExt, Sink, Stream, StreamExt, future::BoxFuture};
-use libp2p::{PeerId, Stream as Libp2pStream, swarm::ConnectionId};
+use libp2p::{PeerId, Stream as Libp2pStream, core::protocol_io::ObjectPath, swarm::ConnectionId};
 
 use crate::{
     config::ReceiveObserver,
     handler::{Delivery, ObjectPieces, TopicEvent},
-    protocol::PieceCodec,
+    protocol::PieceStream,
 };
 
 /// A per-topic outbound subscription stream.
@@ -82,7 +81,7 @@ impl Outbound {
         topic: Vec<u8>,
         peer_id: PeerId,
         connection_id: ConnectionId,
-        framed: Framed<Libp2pStream, PieceCodec>,
+        framed: PieceStream<Libp2pStream>,
         sender: Sender<TopicEvent>,
         receive_observer: Option<ReceiveObserver>,
     ) -> Self {
@@ -179,7 +178,7 @@ impl Outbound {
 /// State machine for a single outbound topic stream.
 pub enum OutboundState {
     /// The stream is open and receiving pieces.
-    Active(Framed<Libp2pStream, PieceCodec>),
+    Active(PieceStream<Libp2pStream>),
     /// The stream is being closed.
     Closing(BoxFuture<'static, Result<(), std::io::Error>>),
     /// The stream is closed.
@@ -188,7 +187,7 @@ pub enum OutboundState {
 
 impl OutboundState {
     /// Starts closing the stream behind `framed`.
-    fn closing(framed: Framed<Libp2pStream, PieceCodec>) -> Self {
+    fn closing(framed: PieceStream<Libp2pStream>) -> Self {
         let mut stream = framed.into_inner();
         Self::Closing(Box::pin(async move { stream.close().await }))
     }
@@ -295,7 +294,7 @@ pub type PieceSender = Sender<ObjectPieces>;
 pub struct Inbound {
     topic: Vec<u8>,
     receiver: Pin<Box<Receiver<ObjectPieces>>>,
-    framed: Pin<Box<Framed<Libp2pStream, PieceCodec>>>,
+    framed: Pin<Box<PieceStream<Libp2pStream>>>,
     state: InboundState,
 }
 
@@ -307,7 +306,7 @@ impl Inbound {
     pub(crate) fn new(
         topic: Vec<u8>,
         receiver: Receiver<ObjectPieces>,
-        framed: Framed<Libp2pStream, PieceCodec>,
+        framed: PieceStream<Libp2pStream>,
     ) -> Self {
         Self {
             topic,
@@ -376,8 +375,19 @@ impl Future for Inbound {
                 InboundState::WaitingReady { message } => {
                     match Sink::poll_ready(this.framed.as_mut(), cx) {
                         Poll::Ready(Ok(())) => {
+                            let owner = this.framed.frame_owner(
+                                ObjectPath::WagglePiece,
+                                &this.topic,
+                                &message.object_id,
+                            );
+                            this.framed.codec_mut().prepare_frame(owner);
                             match Sink::start_send(this.framed.as_mut(), message.into()) {
-                                Ok(()) => this.state = InboundState::Flushing,
+                                Ok(()) => {
+                                    // One frame is encoded and flushed before reading the next item.
+                                    let frame = this.framed.codec_mut().take_frame();
+                                    this.framed.arm(frame);
+                                    this.state = InboundState::Flushing;
+                                }
                                 Err(err) => {
                                     tracing::debug!(
                                         topic = ?this.topic,

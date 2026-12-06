@@ -33,12 +33,17 @@ use bytes::BytesMut;
 use futures::future::BoxFuture;
 use futures::{FutureExt, SinkExt, StreamExt};
 use libp2p::StreamProtocol;
-use libp2p::core::upgrade::{InboundUpgrade, OutboundUpgrade, UpgradeInfo};
+use libp2p::core::{
+    protocol_io::{FrameCapture, FrameOwner, ObjectFrame, Observer, ProtocolStream},
+    upgrade::{InboundUpgrade, OutboundUpgrade, UpgradeInfo},
+};
 use libp2p::futures::{AsyncRead, AsyncWrite};
 
 use crate::protocol::proto::TopicSubscription;
 
 const WAGGLE_PROTOCL: &str = "/waggle/1.0";
+
+pub type PieceStream<C> = Framed<ProtocolStream<C>, PieceCodec>;
 
 /// Protocol upgrade. On negotiation, creates a framed
 /// substream for encoding and decoding protobuf messages.
@@ -47,14 +52,20 @@ pub struct InboundProtocol {
     max_protobuf_size: usize,
     max_open_streams: usize,
     current_open_streams: Arc<AtomicUsize>,
+    io_observer: Option<Observer>,
 }
 
 impl InboundProtocol {
-    pub(crate) fn new(max_protobuf_size: usize, max_open_streams: usize) -> Self {
+    pub(crate) fn new(
+        max_protobuf_size: usize,
+        max_open_streams: usize,
+        io_observer: Option<Observer>,
+    ) -> Self {
         Self {
             max_protobuf_size,
             max_open_streams,
             current_open_streams: Arc::new(AtomicUsize::new(0)),
+            io_observer,
         }
     }
 
@@ -76,7 +87,7 @@ impl<C> InboundUpgrade<C> for InboundProtocol
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    type Output = (TopicSubscription, Framed<C, PieceCodec>);
+    type Output = (TopicSubscription, PieceStream<C>);
     type Error = Error;
     type Future = BoxFuture<'static, Result<Self::Output, Self::Error>>;
 
@@ -84,10 +95,15 @@ where
         let current_open_streams = self.current_open_streams.clone();
         let max_open_streams = self.max_open_streams;
         async move {
+            let capture_objects = self.io_observer.is_some();
+            let stream = ProtocolStream::new(stream, self.io_observer);
             let mut framed = Framed::new(stream, SubscriptionCodec::new(self.max_protobuf_size));
             let subscription = framed.next().await.ok_or(Error::ClosedStream)??;
-            let parts = framed.into_parts().map_codec(Into::into);
-            let framed = Framed::from_parts(parts);
+            let parts = framed.into_parts().map_codec(PieceCodec::from);
+            let mut framed = Framed::from_parts(parts);
+            if capture_objects {
+                framed.codec_mut().capture = Some(Box::default());
+            }
             current_open_streams
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
                     (cur < max_open_streams).then_some(cur + 1)
@@ -103,6 +119,7 @@ where
 pub struct OutboundProtocol {
     pub(crate) max_protobuf_size: usize,
     pub(crate) topic_id: Vec<u8>,
+    pub(crate) io_observer: Option<Observer>,
 }
 
 impl UpgradeInfo for OutboundProtocol {
@@ -118,7 +135,7 @@ impl<C> OutboundUpgrade<C> for OutboundProtocol
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    type Output = (Vec<u8>, Framed<C, PieceCodec>);
+    type Output = (Vec<u8>, PieceStream<C>);
     type Error = prost_codec::Error;
     type Future = BoxFuture<'static, Result<Self::Output, Self::Error>>;
 
@@ -127,10 +144,11 @@ where
             let subscription = proto::TopicSubscription {
                 topic_id: self.topic_id.clone(),
             };
+            let stream = ProtocolStream::new(stream, self.io_observer);
             let mut framed = Framed::new(stream, SubscriptionCodec::new(self.max_protobuf_size));
             framed.send(subscription).await?;
 
-            let parts = framed.into_parts().map_codec(Into::into);
+            let parts = framed.into_parts().map_codec(PieceCodec::from);
             let framed = Framed::from_parts(parts);
             Ok((self.topic_id, framed))
         }
@@ -174,13 +192,27 @@ impl Decoder for SubscriptionCodec {
 #[derive(Debug)]
 pub struct PieceCodec {
     inner: prost_codec::Codec<proto::ObjectPieces>,
+    capture: Option<Box<FrameCapture>>,
 }
 
 impl From<SubscriptionCodec> for PieceCodec {
     fn from(sub: SubscriptionCodec) -> Self {
         Self {
             inner: prost_codec::Codec::new(sub.max_protobuf_size),
+            capture: None,
         }
+    }
+}
+
+impl PieceCodec {
+    pub(crate) fn prepare_frame(&mut self, owner: Option<FrameOwner>) {
+        if let Some(capture) = &mut self.capture {
+            capture.prepare(owner);
+        }
+    }
+
+    pub(crate) fn take_frame(&mut self) -> Option<ObjectFrame> {
+        self.capture.as_mut()?.take_frame()
     }
 }
 
@@ -188,7 +220,16 @@ impl Encoder for PieceCodec {
     type Item<'a> = proto::ObjectPieces;
     type Error = prost_codec::Error;
     fn encode(&mut self, item: Self::Item<'_>, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        self.inner.encode(item, dst)
+        let start = dst.len();
+        self.inner.encode(item, dst)?;
+        if let Some(capture) = &mut self.capture
+            && let Some(frame) = dst.get(start..)
+        {
+            capture.encoded(frame, |frame| {
+                prost_codec::object_value_ranges(frame, None, &[2, 3, 4], 4, [2, 3])
+            });
+        }
+        Ok(())
     }
 }
 

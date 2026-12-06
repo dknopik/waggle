@@ -199,6 +199,7 @@ impl Handler {
             inbound_protocol: InboundProtocol::new(
                 config.max_protobuf_size(),
                 config.max_topic_subscription(),
+                config.io_observer.clone(),
             ),
             config,
             peer_id,
@@ -231,6 +232,7 @@ impl ConnectionHandler for Handler {
                         protocol: SubstreamProtocol::new(
                             OutboundProtocol {
                                 max_protobuf_size: self.config.max_protobuf_size(),
+                                io_observer: self.config.io_observer.clone(),
                                 topic_id,
                             },
                             sender,
