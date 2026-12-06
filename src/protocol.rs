@@ -251,3 +251,52 @@ pub enum Error {
     #[error("Received an invalid topic subscription message: {0}")]
     InvalidSubscription(#[from] prost_codec::Error),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libp2p::core::protocol_io::{ObjectBytes, ObjectKey, ObjectPath, Observe};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[derive(Default)]
+    struct Received(AtomicUsize);
+
+    impl Observe for Received {
+        fn received(&self, bytes: usize) {
+            self.0.fetch_add(bytes, Relaxed);
+        }
+
+        fn transmitted(&self, _: usize) {}
+
+        fn observes_object(&self, _: ObjectPath, _: &[u8]) -> bool {
+            false
+        }
+
+        fn transmitted_object(&self, _: &ObjectKey, _: ObjectBytes) {}
+
+        fn unresolved_object(&self, _: usize) {}
+    }
+
+    #[tokio::test]
+    async fn selected_subscription_bytes_survive_a_rejected_upgrade() {
+        let mut encoded = BytesMut::new();
+        SubscriptionCodec::new(100)
+            .encode(
+                TopicSubscription {
+                    topic_id: b"observed".to_vec(),
+                },
+                &mut encoded,
+            )
+            .unwrap();
+        let read = Arc::new(Received::default());
+        let upgrade = InboundProtocol::new(100, 0, Some(Observer(read.clone())));
+        let result = upgrade
+            .upgrade_inbound(
+                futures::io::Cursor::new(encoded.to_vec()),
+                StreamProtocol::new(WAGGLE_PROTOCL),
+            )
+            .await;
+        assert!(matches!(result, Err(Error::MaxStreamsReached)));
+        assert_eq!(read.0.load(Relaxed), encoded.len());
+    }
+}
