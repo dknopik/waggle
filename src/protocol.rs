@@ -412,7 +412,7 @@ fn decode_partition<M: prost::Message + Default>(
     if capture.receive.is_none() {
         return codec.decode(src);
     }
-    codec.decode_inspecting(src, |frame, prefix| {
+    codec.decode_inspecting(src, |frame, prefix, _| {
         let Some(receive) = &capture.receive else {
             return;
         };
