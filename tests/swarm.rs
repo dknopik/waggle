@@ -479,7 +479,9 @@ async fn connection_close_delivers_waiting_pieces() {
 
 #[tokio::test]
 async fn selected_io_includes_subscriptions_and_owned_piece_frames_in_both_roles() {
-    use libp2p::core::protocol_io::{ObjectBytes, ObjectKey, ObjectPath, Observe, Observer};
+    use libp2p::core::protocol_io::{
+        Direction, ObjectBytes, ObjectKey, ObjectPath, Observe, Observer, PartitionLabel,
+    };
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -489,6 +491,8 @@ async fn selected_io_includes_subscriptions_and_owned_piece_frames_in_both_roles
     struct Counts {
         rx: AtomicUsize,
         tx: AtomicUsize,
+        rx_settled: AtomicUsize,
+        tx_settled: AtomicUsize,
         frames: Mutex<Vec<(Vec<u8>, ObjectBytes)>>,
     }
 
@@ -508,6 +512,24 @@ async fn selected_io_includes_subscriptions_and_owned_piece_frames_in_both_roles
         fn transmitted_object(&self, key: &ObjectKey, bytes: ObjectBytes) {
             assert_eq!(key.topic(), TOPIC);
             self.frames.lock().unwrap().push((key.id().to_vec(), bytes));
+        }
+
+        fn observes_partition(&self, _: Direction) -> bool {
+            true
+        }
+
+        fn topic_category(&self, topic: &[u8]) -> PartitionLabel {
+            assert_eq!(topic, TOPIC);
+            PartitionLabel::Topic(0)
+        }
+
+        fn partitioned(&self, direction: Direction, label: PartitionLabel, bytes: usize) {
+            assert_eq!(label, PartitionLabel::Topic(0));
+            let partition = match direction {
+                Direction::Receive => &self.rx_settled,
+                Direction::Transmit => &self.tx_settled,
+            };
+            partition.fetch_add(bytes, Relaxed);
         }
 
         fn unresolved_object(&self, _: usize) {
@@ -563,4 +585,8 @@ async fn selected_io_includes_subscriptions_and_owned_piece_frames_in_both_roles
     assert_eq!(b_io.tx.load(Relaxed), subscription_bytes + 8);
     assert_eq!(a_io.rx.load(Relaxed), subscription_bytes + 8);
     assert_eq!(b_io.rx.load(Relaxed), subscription_bytes + 13);
+    for io in [&a_io, &b_io] {
+        assert_eq!(io.rx_settled.load(Relaxed), io.rx.load(Relaxed));
+        assert_eq!(io.tx_settled.load(Relaxed), io.tx.load(Relaxed));
+    }
 }

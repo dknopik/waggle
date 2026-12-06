@@ -380,12 +380,15 @@ impl Future for Inbound {
                                 &this.topic,
                                 &message.object_id,
                             );
-                            this.framed.codec_mut().prepare_frame(owner);
+                            let partition = this.framed.reclaim_partition();
+                            this.framed.codec_mut().prepare_frame(owner, partition);
                             match Sink::start_send(this.framed.as_mut(), message.into()) {
                                 Ok(()) => {
                                     // One frame is encoded and flushed before reading the next item.
                                     let frame = this.framed.codec_mut().take_frame();
                                     this.framed.arm(frame);
+                                    let partition = this.framed.codec_mut().take_partition();
+                                    this.framed.arm_partition(partition);
                                     this.state = InboundState::Flushing;
                                 }
                                 Err(err) => {
