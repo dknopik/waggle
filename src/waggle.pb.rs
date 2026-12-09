@@ -6,10 +6,10 @@ pub struct TopicSubscription {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ObjectPieces {
-    #[prost(bytes = "vec", required, tag = "2")]
-    pub object_id: ::prost::alloc::vec::Vec<u8>,
-    #[prost(bytes = "vec", optional, tag = "3")]
-    pub pieces_metadata: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(bytes = "vec", optional, tag = "4")]
-    pub pieces: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    #[prost(bytes = "bytes", required, tag = "2")]
+    pub object_id: ::prost::bytes::Bytes,
+    #[prost(bytes = "bytes", optional, tag = "3")]
+    pub pieces_metadata: ::core::option::Option<::prost::bytes::Bytes>,
+    #[prost(bytes = "bytes", optional, tag = "4")]
+    pub pieces: ::core::option::Option<::prost::bytes::Bytes>,
 }
