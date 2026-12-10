@@ -252,12 +252,12 @@ impl Future for Outbound {
 /// [`Config::max_send_queue_limit`](crate::config::Config::max_send_queue_limit)
 /// messages.
 ///
-/// Dropping every clone of the sender tells the peer that we will never send
-/// on the topic: once the queued pieces are written, the stream is reset with
-/// [`NOT_INTERESTED`](error_code::NOT_INTERESTED). The peer has no means to
-/// open the stream again, so keep the sender for as long as there may be
-/// pieces to send. The reset may overtake the pieces written last, depending
-/// on the transport.
+/// Dropping every clone of the sender ends the subscription: once the queued
+/// pieces are written, our half of the stream is closed. The stream is not
+/// reset, so the queued pieces still reach the peer, which then sees the
+/// stream end with [`CloseReason::Finished`]. The stream is not opened again
+/// on the connection, so keep the sender for as long as there may be pieces
+/// to send.
 pub type PieceSender = Sender<ObjectPieces>;
 
 /// The end of a remote subscription's stream.
@@ -319,7 +319,7 @@ impl Inbound {
     /// Drives the stream until it ends.
     ///
     /// Returns why it ended, and the error code to reset it with, unless the
-    /// remote ended it itself.
+    /// remote ended it itself or we closed our half of it.
     fn poll_end(
         &mut self,
         cx: &mut Context<'_>,
@@ -375,13 +375,12 @@ impl Inbound {
                         self.state = InboundState::WaitingReady { message };
                     }
                     // The channel is closed and drained: the application
-                    // dropped the senders, it will never send on the topic.
+                    // dropped the senders. Every queued piece is written by
+                    // now, so close our half of the stream rather than reset
+                    // it: a reset may discard the pieces still in flight.
                     Poll::Ready(None) => {
                         tracing::debug!(topic = ?self.topic, "Send channel closed");
-                        return Poll::Ready((
-                            Some(error_code::NOT_INTERESTED),
-                            UnsubscribeReason::SenderDropped,
-                        ));
+                        self.state = InboundState::Closing;
                     }
                     Poll::Pending => {
                         self.state = InboundState::WaitingMessage;
@@ -408,6 +407,20 @@ impl Inbound {
                     Poll::Ready(Err(err)) => return Poll::Ready((None, self.failed(err))),
                     Poll::Pending => {
                         self.state = InboundState::Flushing;
+                        return Poll::Pending;
+                    }
+                },
+                InboundState::Closing => match Sink::poll_close(framed.as_mut(), cx) {
+                    Poll::Ready(result) => {
+                        // The subscription ends either way: the application
+                        // dropped the senders.
+                        if let Err(err) = result {
+                            tracing::debug!(topic = ?self.topic, "Failed to close inbound stream: {err}");
+                        }
+                        return Poll::Ready((None, UnsubscribeReason::SenderDropped));
+                    }
+                    Poll::Pending => {
+                        self.state = InboundState::Closing;
                         return Poll::Pending;
                     }
                 },
@@ -444,6 +457,9 @@ enum InboundState {
     WaitingReady { message: ObjectPieces },
     /// A message was accepted; the sink is flushing it.
     Flushing,
+    /// Every sender was dropped and the queued messages are written; closing
+    /// our half of the stream.
+    Closing,
     /// Temporary state used during state transitions.
     Poisoned,
 }

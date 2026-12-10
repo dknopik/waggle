@@ -176,7 +176,7 @@ pub enum UnsubscribeReason {
     /// stream is reported next.
     Replaced,
     /// Every clone of the subscription's [`PieceSender`] was dropped. We
-    /// reset the stream with [`NOT_INTERESTED`](error_code::NOT_INTERESTED).
+    /// closed our half of the stream once the queued pieces were written.
     SenderDropped,
     /// The peer sent data on the stream after subscribing. We reset the
     /// stream with [`StreamErrorCode::PROTOCOL_VIOLATION`].

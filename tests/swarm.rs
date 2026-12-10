@@ -509,7 +509,7 @@ async fn dropping_sender_ends_subscription() {
         UnsubscribeReason::SenderDropped
     );
     assert_eq!(b.recv(a.peer_id).await, pieces(0));
-    assert_eq!(b.closed(a.peer_id).await, CloseReason::NotInterested);
+    assert_eq!(b.closed(a.peer_id).await, CloseReason::Finished);
 }
 
 #[tokio::test]
