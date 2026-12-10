@@ -69,20 +69,29 @@ impl Config {
         self
     }
 
-    /// The maximum number of topics a single peer may subscribe to.
+    /// The maximum number of topics a single peer may subscribe to on one
+    /// connection.
+    ///
+    /// Subscriptions over the limit are reset with
+    /// [`StreamErrorCode::RESOURCE_LIMIT_EXCEEDED`](libp2p::swarm::StreamErrorCode::RESOURCE_LIMIT_EXCEEDED).
     ///
     /// Defaults to 50.
     pub fn max_topic_subscription(&self) -> usize {
         self.max_topic_subscription
     }
 
-    /// Sets the maximum number of topics a single peer may subscribe to.
+    /// Sets the maximum number of topics a single peer may subscribe to on
+    /// one connection.
     pub fn set_max_topic_subscription(mut self, value: usize) -> Self {
         self.max_topic_subscription = value;
         self
     }
 
     /// The maximum size in bytes of a single protobuf message on the wire.
+    ///
+    /// A subscription stream on which a peer sends a larger message is reset
+    /// with
+    /// [`StreamErrorCode::PROTOCOL_VIOLATION`](libp2p::swarm::StreamErrorCode::PROTOCOL_VIOLATION).
     ///
     /// Defaults to 65536 (64 KB).
     pub fn max_protobuf_size(&self) -> usize {
@@ -97,7 +106,10 @@ impl Config {
 
     /// The topic subscription whitelist.
     ///
-    /// When it is `None`, all topic subscriptions are accepted.
+    /// When it is `None`, all topic subscriptions are accepted. Otherwise,
+    /// the subscriptions of peers to other topics are reset with
+    /// [`NOT_INTERESTED`](crate::error_code::NOT_INTERESTED): we will never
+    /// send on these topics.
     pub fn topic_whitelist(&self) -> Option<&HashSet<Vec<u8>>> {
         self.topic_whitelist.as_deref()
     }

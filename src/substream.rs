@@ -18,6 +18,7 @@
 // SOFTWARE.
 
 use std::{
+    convert::Infallible,
     future::Future,
     pin::Pin,
     task::{Context, Poll},
@@ -25,12 +26,16 @@ use std::{
 
 use async_channel::{Receiver, Sender, TrySendError};
 use asynchronous_codec::Framed;
-use futures::{AsyncWriteExt, Sink, Stream, StreamExt, future::BoxFuture};
-use libp2p::{PeerId, Stream as Libp2pStream, swarm::ConnectionId};
+use futures::{Sink, Stream, StreamExt, channel::oneshot, future::BoxFuture};
+use libp2p::{
+    PeerId, Stream as Libp2pStream,
+    swarm::{ConnectionId, StreamErrorCode},
+};
 
 use crate::{
-    handler::{Delivery, ObjectPieces, TopicEvent},
-    protocol::PieceCodec,
+    error_code,
+    handler::{CloseReason, Delivery, ObjectPieces, TopicEvent, UnsubscribeReason},
+    protocol::{PieceCodec, is_invalid_message, reset_code},
 };
 
 /// A per-topic outbound subscription stream.
@@ -39,8 +44,9 @@ use crate::{
 /// topic's channel, between a [`TopicEvent::Opened`] and a
 /// [`TopicEvent::Closed`]. Stops reading while a message waits for room in
 /// the channel. Completes once the stream ended and the `Closed` was
-/// delivered, or once the channel closed and the stream with it: the
-/// application dropped the receiver, unsubscribing from the topic.
+/// delivered, or once the channel closed: the application dropped the
+/// receiver, unsubscribing from the topic, which resets the stream with
+/// [`UNSUBSCRIBE`](error_code::UNSUBSCRIBE).
 pub struct Outbound {
     topic: Vec<u8>,
     /// The remote peer of the stream.
@@ -54,7 +60,8 @@ pub struct Outbound {
     /// The message waiting for room in the channel. Resolves to `false` when
     /// the channel closes.
     delivery: Option<BoxFuture<'static, bool>>,
-    state: OutboundState,
+    /// The stream, until it ends.
+    framed: Option<Framed<Libp2pStream, PieceCodec>>,
 }
 
 impl std::fmt::Debug for Outbound {
@@ -65,7 +72,7 @@ impl std::fmt::Debug for Outbound {
             .field("connection_id", &self.connection_id)
             .field("sender", &self.sender)
             .field("delivering", &self.delivery.is_some())
-            .field("state", &self.state)
+            .field("framed", &self.framed)
             .finish_non_exhaustive()
     }
 }
@@ -75,7 +82,7 @@ impl Outbound {
     ///
     /// `framed` is the negotiated subscription stream to `peer_id` on
     /// `connection_id`. `sender` is a clone of the sending half of the
-    /// topic's channel; the stream closes when the channel closes.
+    /// topic's channel; the stream is reset when the channel closes.
     pub(crate) fn new(
         topic: Vec<u8>,
         peer_id: PeerId,
@@ -92,7 +99,7 @@ impl Outbound {
             sender,
             unsubscribed: Box::pin(async move { watched.closed().await }),
             delivery: None,
-            state: OutboundState::Active(framed),
+            framed: Some(framed),
         };
         outbound.deliver(TopicEvent::Opened {
             peer_id,
@@ -116,28 +123,32 @@ impl Outbound {
     }
 
     /// The channel closed: the application unsubscribed. Drops the message
-    /// waiting for room and closes the stream quietly.
+    /// waiting for room and resets the stream, telling the remote that we
+    /// unsubscribe.
     fn unsubscribe(&mut self) {
         tracing::debug!(topic = ?self.topic, "Receive channel closed");
         self.delivery = None;
-        self.close_stream();
+        self.close(Some(error_code::UNSUBSCRIBE));
     }
 
-    /// The stream ended: closes it and tells the application.
-    fn end(&mut self) {
-        self.close_stream();
+    /// The stream ended: closes it and tells the application why.
+    ///
+    /// Resets the stream with `code`, unless the remote ended it itself.
+    fn end(&mut self, code: Option<StreamErrorCode>, reason: CloseReason) {
+        self.close(code);
         self.deliver(TopicEvent::Closed {
             peer_id: self.peer_id,
             connection_id: self.connection_id,
+            reason,
         });
     }
 
-    /// Starts closing the stream, unless it is closing already.
-    fn close_stream(&mut self) {
-        self.state = match std::mem::replace(&mut self.state, OutboundState::Closed) {
-            OutboundState::Active(framed) => OutboundState::closing(framed),
-            state => state,
-        };
+    /// Ends the stream, unless it ended already: resets it with `code`, or
+    /// drops it.
+    fn close(&mut self, code: Option<StreamErrorCode>) {
+        if let (Some(framed), Some(code)) = (self.framed.take(), code) {
+            framed.into_inner().reset(code);
+        }
     }
 
     /// Ends the stream with its connection.
@@ -149,9 +160,10 @@ impl Outbound {
         if self.sender.is_closed() {
             return None;
         }
-        let closed = matches!(self.state, OutboundState::Active(_)).then_some(TopicEvent::Closed {
+        let closed = self.framed.is_some().then_some(TopicEvent::Closed {
             peer_id: self.peer_id,
             connection_id: self.connection_id,
+            reason: CloseReason::ConnectionClosed,
         });
         let Self {
             sender, delivery, ..
@@ -172,34 +184,6 @@ impl Outbound {
     }
 }
 
-/// State machine for a single outbound topic stream.
-pub enum OutboundState {
-    /// The stream is open and receiving pieces.
-    Active(Framed<Libp2pStream, PieceCodec>),
-    /// The stream is being closed.
-    Closing(BoxFuture<'static, Result<(), std::io::Error>>),
-    /// The stream is closed.
-    Closed,
-}
-
-impl OutboundState {
-    /// Starts closing the stream behind `framed`.
-    fn closing(framed: Framed<Libp2pStream, PieceCodec>) -> Self {
-        let mut stream = framed.into_inner();
-        Self::Closing(Box::pin(async move { stream.close().await }))
-    }
-}
-
-impl std::fmt::Debug for OutboundState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Active(arg0) => f.debug_tuple("Active").field(arg0).finish(),
-            Self::Closing(_) => f.debug_tuple("Closing").finish(),
-            Self::Closed => f.debug_tuple("Closed").finish(),
-        }
-    }
-}
-
 impl Future for Outbound {
     type Output = ();
 
@@ -212,51 +196,50 @@ impl Future for Outbound {
                 match delivery.as_mut().poll(cx) {
                     Poll::Ready(true) => this.delivery = None,
                     Poll::Ready(false) => this.unsubscribe(),
-                    Poll::Pending => {}
+                    Poll::Pending => return Poll::Pending,
                 }
             }
 
-            match &mut this.state {
-                OutboundState::Active(framed) => {
-                    if this.delivery.is_some() {
-                        return Poll::Pending;
-                    }
+            // The application dropped the receiver: reset the stream without
+            // waiting for the next piece.
+            if this.framed.is_some() && this.unsubscribed.as_mut().poll(cx).is_ready() {
+                this.unsubscribe();
+            }
 
-                    // The application dropped the receiver: close the stream
-                    // without waiting for the next piece.
-                    if this.unsubscribed.as_mut().poll(cx).is_ready() {
-                        this.unsubscribe();
-                        continue;
-                    }
+            // Done once the stream ended and its `Closed` is delivered.
+            let Some(framed) = &mut this.framed else {
+                return Poll::Ready(());
+            };
 
-                    match framed.poll_next_unpin(cx) {
-                        Poll::Ready(Some(Ok(pieces))) => this.deliver(TopicEvent::Pieces {
-                            peer_id: this.peer_id,
-                            connection_id: this.connection_id,
-                            pieces: pieces.into(),
-                        }),
-                        Poll::Ready(Some(Err(err))) => {
-                            // TODO: Report a protocol violation when data is invalid?
-                            tracing::debug!("Failed to decode piece: {err}");
-                            this.end();
-                        }
-                        // The peer closed the stream.
-                        Poll::Ready(None) => this.end(),
-                        Poll::Pending => return Poll::Pending,
+            match framed.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(pieces))) => this.deliver(TopicEvent::Pieces {
+                    peer_id: this.peer_id,
+                    connection_id: this.connection_id,
+                    pieces: pieces.into(),
+                }),
+                Poll::Ready(Some(Err(err))) => {
+                    if let Some(code) = reset_code(&err) {
+                        tracing::debug!(topic = ?this.topic, %code, "Remote reset outbound stream");
+                        let reason = if code == error_code::NOT_INTERESTED {
+                            CloseReason::NotInterested
+                        } else {
+                            CloseReason::Reset(code)
+                        };
+                        this.end(None, reason);
+                    } else if is_invalid_message(&err) {
+                        tracing::debug!(topic = ?this.topic, "Failed to decode piece: {err}");
+                        this.end(
+                            Some(StreamErrorCode::PROTOCOL_VIOLATION),
+                            CloseReason::InvalidMessage,
+                        );
+                    } else {
+                        tracing::debug!(topic = ?this.topic, "Outbound stream error: {err}");
+                        this.end(None, CloseReason::Error);
                     }
                 }
-                OutboundState::Closing(closing) => {
-                    let Poll::Ready(result) = closing.as_mut().poll(cx) else {
-                        return Poll::Pending;
-                    };
-                    if let Err(err) = result {
-                        tracing::debug!("Error closing outbound stream: {err}");
-                    }
-                    this.state = OutboundState::Closed;
-                }
-                // Done once the `Closed` is delivered.
-                OutboundState::Closed if this.delivery.is_some() => return Poll::Pending,
-                OutboundState::Closed => return Poll::Ready(()),
+                // The peer closed the stream.
+                Poll::Ready(None) => this.end(None, CloseReason::Finished),
+                Poll::Pending => return Poll::Pending,
             }
         }
     }
@@ -268,18 +251,43 @@ impl Future for Outbound {
 /// written to the subscription stream the peer opened. Holds up to
 /// [`Config::max_send_queue_limit`](crate::config::Config::max_send_queue_limit)
 /// messages.
+///
+/// Dropping every clone of the sender tells the peer that we will never send
+/// on the topic: once the queued pieces are written, the stream is reset with
+/// [`NOT_INTERESTED`](error_code::NOT_INTERESTED). The peer has no means to
+/// open the stream again, so keep the sender for as long as there may be
+/// pieces to send. The reset may overtake the pieces written last, depending
+/// on the transport.
 pub type PieceSender = Sender<ObjectPieces>;
+
+/// The end of a remote subscription's stream.
+pub struct InboundEnd {
+    /// The topic the remote had subscribed to.
+    pub(crate) topic: Vec<u8>,
+    /// The id the stream's [`Inbound`] was created with.
+    pub(crate) id: u64,
+    /// Why the stream ended.
+    pub(crate) reason: UnsubscribeReason,
+}
 
 /// A per-topic inbound stream writer.
 ///
 /// Reads the messages of one topic from its channel and writes them to the
 /// subscription stream the remote peer opened for that topic. The future
-/// completes with the topic when the remote closes its half of the stream,
-/// every sender of the channel is dropped, or a write fails.
+/// completes when the remote resets the stream, a newer stream for the topic
+/// replaces it, every sender of the channel is dropped, or a write fails.
 pub struct Inbound {
     topic: Vec<u8>,
+    /// Tells the stream apart from the others the remote opens for the topic.
+    id: u64,
     receiver: Pin<Box<Receiver<ObjectPieces>>>,
-    framed: Pin<Box<Framed<Libp2pStream, PieceCodec>>>,
+    /// The stream, until it ends.
+    framed: Option<Framed<Libp2pStream, PieceCodec>>,
+    /// Resolves when a newer stream for the topic replaces this one: its
+    /// sending half is dropped.
+    replaced: oneshot::Receiver<Infallible>,
+    /// Whether the remote closed its half of the stream.
+    read_closed: bool,
     state: InboundState,
 }
 
@@ -287,17 +295,144 @@ impl Inbound {
     /// Creates a new `Inbound` stream writer for a topic.
     ///
     /// `receiver` is the channel with the messages to send on `topic`.
-    /// `framed` is the subscription stream the remote peer opened.
+    /// `framed` is the subscription stream the remote peer opened. Dropping
+    /// the sending half of `replaced` resets the stream in favour of a newer
+    /// one for the topic.
     pub(crate) fn new(
         topic: Vec<u8>,
+        id: u64,
         receiver: Receiver<ObjectPieces>,
         framed: Framed<Libp2pStream, PieceCodec>,
+        replaced: oneshot::Receiver<Infallible>,
     ) -> Self {
         Self {
             topic,
+            id,
             receiver: Box::pin(receiver),
-            framed: Box::pin(framed),
+            framed: Some(framed),
+            replaced,
+            read_closed: false,
             state: InboundState::WaitingMessage,
+        }
+    }
+
+    /// Drives the stream until it ends.
+    ///
+    /// Returns why it ended, and the error code to reset it with, unless the
+    /// remote ended it itself.
+    fn poll_end(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<(Option<StreamErrorCode>, UnsubscribeReason)> {
+        // The stream ended already.
+        let Some(framed) = &mut self.framed else {
+            return Poll::Pending;
+        };
+        let mut framed = Pin::new(framed);
+
+        if Pin::new(&mut self.replaced).poll(cx).is_ready() {
+            tracing::debug!(topic = ?self.topic, "Inbound stream replaced by a newer one");
+            return Poll::Ready((Some(StreamErrorCode::NO_ERROR), UnsubscribeReason::Replaced));
+        }
+
+        // The remote sends nothing after subscribing: its half of the stream
+        // only tells us when it resets the stream.
+        if !self.read_closed {
+            match framed.as_mut().poll_next(cx) {
+                // The remote closed its half of the stream, which is not an
+                // unsubscription: it resets the stream for that. From here
+                // on, a write is what tells us about the reset.
+                Poll::Ready(None) => {
+                    tracing::debug!(topic = ?self.topic, "Remote closed its half of inbound stream");
+                    self.read_closed = true;
+                }
+                Poll::Ready(Some(Ok(_))) => {
+                    tracing::debug!(topic = ?self.topic, "Unexpected message on inbound stream");
+                    return Poll::Ready((
+                        Some(StreamErrorCode::PROTOCOL_VIOLATION),
+                        UnsubscribeReason::ProtocolViolation,
+                    ));
+                }
+                Poll::Ready(Some(Err(err))) if is_invalid_message(&err) => {
+                    tracing::debug!(topic = ?self.topic, "Invalid data on inbound stream: {err}");
+                    return Poll::Ready((
+                        Some(StreamErrorCode::PROTOCOL_VIOLATION),
+                        UnsubscribeReason::ProtocolViolation,
+                    ));
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    return Poll::Ready((None, self.failed(err)));
+                }
+                Poll::Pending => {}
+            }
+        }
+
+        loop {
+            let state = std::mem::replace(&mut self.state, InboundState::Poisoned);
+            match state {
+                InboundState::WaitingMessage => match self.receiver.as_mut().poll_next(cx) {
+                    Poll::Ready(Some(message)) => {
+                        self.state = InboundState::WaitingReady { message };
+                    }
+                    // The channel is closed and drained: the application
+                    // dropped the senders, it will never send on the topic.
+                    Poll::Ready(None) => {
+                        tracing::debug!(topic = ?self.topic, "Send channel closed");
+                        return Poll::Ready((
+                            Some(error_code::NOT_INTERESTED),
+                            UnsubscribeReason::SenderDropped,
+                        ));
+                    }
+                    Poll::Pending => {
+                        self.state = InboundState::WaitingMessage;
+                        return Poll::Pending;
+                    }
+                },
+                InboundState::WaitingReady { message } => {
+                    match Sink::poll_ready(framed.as_mut(), cx) {
+                        Poll::Ready(Ok(())) => {
+                            match Sink::start_send(framed.as_mut(), message.into()) {
+                                Ok(()) => self.state = InboundState::Flushing,
+                                Err(err) => return Poll::Ready((None, self.failed(err))),
+                            }
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready((None, self.failed(err))),
+                        Poll::Pending => {
+                            self.state = InboundState::WaitingReady { message };
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                InboundState::Flushing => match Sink::poll_flush(framed.as_mut(), cx) {
+                    Poll::Ready(Ok(())) => self.state = InboundState::WaitingMessage,
+                    Poll::Ready(Err(err)) => return Poll::Ready((None, self.failed(err))),
+                    Poll::Pending => {
+                        self.state = InboundState::Flushing;
+                        return Poll::Pending;
+                    }
+                },
+                InboundState::Poisoned => {
+                    panic!("entered poisoned inbound stream state")
+                }
+            }
+        }
+    }
+
+    /// Why the stream ended, given the error a read or a write failed with.
+    fn failed(&self, err: prost_codec::Error) -> UnsubscribeReason {
+        match reset_code(&err) {
+            Some(code) => {
+                tracing::debug!(topic = ?self.topic, %code, "Remote reset inbound stream");
+                if code == error_code::UNSUBSCRIBE {
+                    UnsubscribeReason::Unsubscribed
+                } else {
+                    UnsubscribeReason::Reset(code)
+                }
+            }
+            None => {
+                tracing::debug!(topic = ?self.topic, "Inbound stream error: {err}");
+                UnsubscribeReason::Error
+            }
         }
     }
 }
@@ -309,100 +444,28 @@ enum InboundState {
     WaitingReady { message: ObjectPieces },
     /// A message was accepted; the sink is flushing it.
     Flushing,
-    /// The writer ended.
-    Closed,
     /// Temporary state used during state transitions.
     Poisoned,
 }
 
 impl Future for Inbound {
-    type Output = Vec<u8>;
+    type Output = InboundEnd;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
+        let (code, reason) = futures::ready!(this.poll_end(cx));
 
-        // The remote sends nothing after subscribing: its half of the stream
-        // only ends when it unsubscribes or the stream fails.
-        if !matches!(this.state, InboundState::Closed)
-            && let Poll::Ready(read) = this.framed.as_mut().poll_next(cx)
-        {
-            match read {
-                None => tracing::debug!(topic = ?this.topic, "Remote closed inbound stream"),
-                Some(Ok(_)) => {
-                    tracing::debug!(topic = ?this.topic, "Unexpected message on inbound stream")
-                }
-                Some(Err(err)) => {
-                    tracing::debug!(topic = ?this.topic, "Inbound stream error: {err}")
-                }
-            }
-            this.state = InboundState::Closed;
-            return Poll::Ready(this.topic.clone());
+        // Reset the stream with the error code, or drop it.
+        if let (Some(framed), Some(code)) = (this.framed.take(), code) {
+            framed.into_inner().reset(code);
         }
+        // The senders learn that the subscription ended.
+        this.receiver.close();
 
-        loop {
-            let state = std::mem::replace(&mut this.state, InboundState::Poisoned);
-            match state {
-                InboundState::WaitingMessage => match this.receiver.as_mut().poll_next(cx) {
-                    Poll::Ready(Some(message)) => {
-                        this.state = InboundState::WaitingReady { message };
-                    }
-                    // The channel is closed and drained: the local side stopped it.
-                    Poll::Ready(None) => {
-                        tracing::debug!(topic = ?this.topic, "Outbound channel closed");
-                        this.state = InboundState::Closed;
-                        return Poll::Ready(this.topic.clone());
-                    }
-                    Poll::Pending => {
-                        this.state = InboundState::WaitingMessage;
-                        return Poll::Pending;
-                    }
-                },
-                InboundState::WaitingReady { message } => {
-                    match Sink::poll_ready(this.framed.as_mut(), cx) {
-                        Poll::Ready(Ok(())) => {
-                            match Sink::start_send(this.framed.as_mut(), message.into()) {
-                                Ok(()) => this.state = InboundState::Flushing,
-                                Err(err) => {
-                                    tracing::debug!(
-                                        topic = ?this.topic,
-                                        "Failed to send message on inbound stream: {err}"
-                                    );
-                                    this.state = InboundState::Closed;
-                                    return Poll::Ready(this.topic.clone());
-                                }
-                            }
-                        }
-                        Poll::Ready(Err(err)) => {
-                            tracing::debug!(topic = ?this.topic, "Inbound stream error: {err}");
-                            this.state = InboundState::Closed;
-                            return Poll::Ready(this.topic.clone());
-                        }
-                        Poll::Pending => {
-                            this.state = InboundState::WaitingReady { message };
-                            return Poll::Pending;
-                        }
-                    }
-                }
-                InboundState::Flushing => match Sink::poll_flush(this.framed.as_mut(), cx) {
-                    Poll::Ready(Ok(())) => this.state = InboundState::WaitingMessage,
-                    Poll::Ready(Err(err)) => {
-                        tracing::debug!(
-                            topic = ?this.topic,
-                            "Failed to flush inbound stream: {err}"
-                        );
-                        this.state = InboundState::Closed;
-                        return Poll::Ready(this.topic.clone());
-                    }
-                    Poll::Pending => {
-                        this.state = InboundState::Flushing;
-                        return Poll::Pending;
-                    }
-                },
-                InboundState::Closed => return Poll::Ready(this.topic.clone()),
-                InboundState::Poisoned => {
-                    panic!("entered poisoned inbound stream state")
-                }
-            }
-        }
+        Poll::Ready(InboundEnd {
+            topic: std::mem::take(&mut this.topic),
+            id: this.id,
+            reason,
+        })
     }
 }

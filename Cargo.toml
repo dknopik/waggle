@@ -18,13 +18,20 @@ async-channel = "2.5.0"
 asynchronous-codec = "0.7"
 bytes = "1"
 futures = "0.3"
-libp2p = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f"}
+libp2p = { git = "https://github.com/dknopik/rust-libp2p", rev = "f2cdd3990bb8cf2bec90f0145fb639768e9514ef"}
 prost = "0.14"
-prost-codec = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f" }
+prost-codec = { git = "https://github.com/dknopik/rust-libp2p", rev = "f2cdd3990bb8cf2bec90f0145fb639768e9514ef" }
 thiserror = "2.0.20"
 tracing = "0.1"
 
 [dev-dependencies]
-libp2p = { git = "https://github.com/libp2p/rust-libp2p", rev = "9eb8691cd760418305baab4d87c8f4e23573222f", features = ["ed25519", "plaintext", "tokio", "yamux"] }
+libp2p = { git = "https://github.com/dknopik/rust-libp2p", rev = "f2cdd3990bb8cf2bec90f0145fb639768e9514ef", features = ["ed25519", "plaintext", "tokio", "yamux"] }
+libp2p-stream = { git = "https://github.com/dknopik/rust-libp2p", rev = "f2cdd3990bb8cf2bec90f0145fb639768e9514ef" }
 rand = "0.10"
 tokio = { version = "1", features = ["macros", "rt", "time"] }
+
+[patch.crates-io]
+# Stream resets with an error code are not part of a `yamux` release yet. `rust-libp2p` patches
+# this in its own workspace, which does not carry over to the crates that depend on it.
+# TODO: Remove this once `libp2p-yamux` depends on a published `yamux`.
+yamux = { git = "https://github.com/libp2p/rust-yamux", rev = "057584bf6d5a538331ac53824e2ed94060b4c3b4" }

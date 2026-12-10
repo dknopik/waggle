@@ -19,18 +19,19 @@
 // DEALINGS IN THE SOFTWARE.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
+    convert::Infallible,
     pin::Pin,
     task::{Context, Poll},
 };
 
 use async_channel::{Sender, bounded};
 use bytes::Bytes;
-use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use futures::{StreamExt, channel::oneshot, future::BoxFuture, stream::FuturesUnordered};
 use libp2p::{
     PeerId,
     swarm::{
-        ConnectionHandler, ConnectionHandlerEvent, ConnectionId,
+        ConnectionHandler, ConnectionHandlerEvent, ConnectionId, StreamErrorCode,
         handler::{
             ConnectionEvent, DialUpgradeError, FullyNegotiatedInbound, FullyNegotiatedOutbound,
             StreamUpgradeError, SubstreamProtocol,
@@ -41,6 +42,7 @@ use libp2p::{
 pub use crate::substream::PieceSender;
 use crate::{
     config::Config,
+    error_code,
     protocol::{InboundProtocol, OutboundProtocol, proto},
     substream::{Inbound, Outbound},
 };
@@ -68,10 +70,11 @@ pub enum Event {
         topic_id: Vec<u8>,
         sender: PieceSender,
     },
-    /// The remote peer's subscription ended: the remote closed the stream,
-    /// an error occurred, the connection closed, or every `sender` was
-    /// dropped.
-    Unsubscribed { topic_id: Vec<u8> },
+    /// The remote peer's subscription ended, for the given `reason`.
+    Unsubscribed {
+        topic_id: Vec<u8>,
+        reason: UnsubscribeReason,
+    },
     /// The connection closed while one of our subscription streams still
     /// owed the application topic events, at least its
     /// [`TopicEvent::Closed`]. The behaviour drives the delivery, so a full
@@ -121,14 +124,67 @@ pub enum TopicEvent {
         /// The pieces.
         pieces: ObjectPieces,
     },
-    /// Our subscription stream to a peer ended: the peer closed it, the
-    /// stream failed, or the connection closed. No more pieces arrive on it.
+    /// Our subscription stream to a peer ended. No more pieces arrive on it.
+    ///
+    /// We remain subscribed to the topic, but the stream is not opened again
+    /// on this connection.
     Closed {
         /// The peer we subscribed to.
         peer_id: PeerId,
         /// The connection the stream was on.
         connection_id: ConnectionId,
+        /// Why the stream ended.
+        reason: CloseReason,
     },
+}
+
+/// Why our subscription stream to a peer ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    /// The peer reset the stream with
+    /// [`NOT_INTERESTED`](error_code::NOT_INTERESTED): it will never send
+    /// pieces on the topic.
+    NotInterested,
+    /// The peer reset the stream with another error code. The code is
+    /// [`StreamErrorCode::NO_ERROR`] if the peer sent none, or if the
+    /// transport does not transmit error codes.
+    Reset(StreamErrorCode),
+    /// The peer closed the stream without resetting it.
+    Finished,
+    /// The peer sent a message that is invalid, or larger than
+    /// [`Config::max_protobuf_size`]. We reset the stream with
+    /// [`StreamErrorCode::PROTOCOL_VIOLATION`].
+    InvalidMessage,
+    /// The stream failed.
+    Error,
+    /// The connection closed.
+    ConnectionClosed,
+}
+
+/// Why a remote peer's subscription ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsubscribeReason {
+    /// The peer reset the stream with
+    /// [`UNSUBSCRIBE`](error_code::UNSUBSCRIBE).
+    Unsubscribed,
+    /// The peer reset the stream with another error code. The code is
+    /// [`StreamErrorCode::NO_ERROR`] if the peer sent none, or if the
+    /// transport does not transmit error codes.
+    Reset(StreamErrorCode),
+    /// The peer opened another stream for the topic on the connection, which
+    /// replaces this one. We reset the stream. The subscription on the new
+    /// stream is reported next.
+    Replaced,
+    /// Every clone of the subscription's [`PieceSender`] was dropped. We
+    /// reset the stream with [`NOT_INTERESTED`](error_code::NOT_INTERESTED).
+    SenderDropped,
+    /// The peer sent data on the stream after subscribing. We reset the
+    /// stream with [`StreamErrorCode::PROTOCOL_VIOLATION`].
+    ProtocolViolation,
+    /// The stream failed.
+    Error,
+    /// The connection closed.
+    ConnectionClosed,
 }
 
 /// A set of object pieces of one object, exchanged with a peer on a topic.
@@ -138,7 +194,7 @@ pub enum TopicEvent {
 /// holding it in memory once per peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectPieces {
-    pub object_id: Bytes,
+    pub object_id: Option<Bytes>,
     pub metadata: Option<Bytes>,
     pub pieces: Option<Bytes>,
 }
@@ -169,7 +225,7 @@ impl From<ObjectPieces> for proto::ObjectPieces {
 /// streams of the topics we subscribed to, and the send streams of the
 /// topics the remote peer subscribed to. Each stream is wired directly to a
 /// channel handed to the application. Delivers events to the behaviour and
-/// enforces the inbound stream limit.
+/// enforces the limit of remote subscriptions.
 pub struct Handler {
     /// Configuration for limits, queue sizes, and wire sizes.
     config: Config,
@@ -177,16 +233,28 @@ pub struct Handler {
     peer_id: PeerId,
     /// The connection the handler manages.
     connection_id: ConnectionId,
-    /// Negotiates inbound substreams and enforces the inbound stream limit.
+    /// Negotiates inbound substreams.
     inbound_protocol: InboundProtocol,
     /// The receive streams of the topics we subscribed to on this connection.
     outbound_substreams: FuturesUnordered<Outbound>,
-    /// The topics the remote peer subscribed to on this connection.
-    inbound_subscriptions: HashSet<Vec<u8>>,
-    /// The send streams for the topics the remote peer subscribed to.
+    /// The topics the remote peer subscribed to on this connection, each with
+    /// the one stream that carries the subscription.
+    inbound_subscriptions: HashMap<Vec<u8>, InboundSubscription>,
+    /// The id of the next stream the remote subscribes on.
+    next_inbound_id: u64,
+    /// The send streams for the topics the remote peer subscribed to, and the
+    /// ones that were replaced and are being reset.
     inbound_substreams: FuturesUnordered<Inbound>,
     /// The connection events to deliver to the swarm, drained in `poll`.
     pending_events: VecDeque<ConnectionHandlerEvent<OutboundProtocol, Sender<TopicEvent>, Event>>,
+}
+
+/// A subscription of the remote peer on a connection.
+struct InboundSubscription {
+    /// The id of the stream that carries the subscription.
+    id: u64,
+    /// Dropped to tell the stream that a newer one for the topic replaced it.
+    _replace: oneshot::Sender<Infallible>,
 }
 
 impl Handler {
@@ -196,15 +264,13 @@ impl Handler {
     /// `config` holds the limits, queue sizes, and wire sizes.
     pub(crate) fn new(config: Config, peer_id: PeerId, connection_id: ConnectionId) -> Self {
         Self {
-            inbound_protocol: InboundProtocol::new(
-                config.max_protobuf_size(),
-                config.max_topic_subscription(),
-            ),
+            inbound_protocol: InboundProtocol::new(config.max_protobuf_size()),
             config,
             peer_id,
             connection_id,
             outbound_substreams: FuturesUnordered::new(),
-            inbound_subscriptions: HashSet::new(),
+            inbound_subscriptions: HashMap::new(),
+            next_inbound_id: 0,
             inbound_substreams: FuturesUnordered::new(),
             pending_events: VecDeque::new(),
         }
@@ -256,11 +322,22 @@ impl ConnectionHandler for Handler {
 
         // Then drive the send streams of the topics the remote subscribed to,
         // dropping the ones that completed.
-        if let Poll::Ready(Some(topic_id)) = self.inbound_substreams.poll_next_unpin(cx) {
-            self.inbound_subscriptions.remove(&topic_id);
-            self.inbound_protocol.stream_closed();
+        while let Poll::Ready(Some(end)) = self.inbound_substreams.poll_next_unpin(cx) {
+            // A replaced stream was reported when its replacement arrived,
+            // and the topic's subscription is on the newer stream by now.
+            if self
+                .inbound_subscriptions
+                .get(&end.topic)
+                .is_none_or(|subscription| subscription.id != end.id)
+            {
+                continue;
+            }
+            self.inbound_subscriptions.remove(&end.topic);
             return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(
-                Event::Unsubscribed { topic_id },
+                Event::Unsubscribed {
+                    topic_id: end.topic,
+                    reason: end.reason,
+                },
             ));
         }
 
@@ -273,8 +350,11 @@ impl ConnectionHandler for Handler {
         // subscription is reported before it ends.
         self.inbound_substreams.clear();
         self.pending_events
-            .extend(self.inbound_subscriptions.drain().map(|topic_id| {
-                ConnectionHandlerEvent::NotifyBehaviour(Event::Unsubscribed { topic_id })
+            .extend(self.inbound_subscriptions.drain().map(|(topic_id, _)| {
+                ConnectionHandlerEvent::NotifyBehaviour(Event::Unsubscribed {
+                    topic_id,
+                    reason: UnsubscribeReason::ConnectionClosed,
+                })
             }));
         // Our subscriptions end with the connection too. The behaviour
         // delivers what their streams still owe the application.
@@ -306,41 +386,67 @@ impl ConnectionHandler for Handler {
     ) {
         match event {
             ConnectionEvent::FullyNegotiatedInbound(FullyNegotiatedInbound {
-                protocol: (subscription, framed),
+                protocol: (topic_id, framed),
                 ..
             }) => {
+                // We will never send on a topic that is not whitelisted.
                 if self
                     .config
                     .topic_whitelist
                     .as_ref()
-                    .is_some_and(|w| !w.contains(&subscription.topic_id))
+                    .is_some_and(|w| !w.contains(&topic_id))
                 {
                     tracing::debug!("Subscription to non-whitelisted topic rejected");
-                    self.inbound_protocol.stream_closed();
+                    framed.into_inner().reset(error_code::NOT_INTERESTED);
                     return;
                 }
 
-                if self.inbound_subscriptions.contains(&subscription.topic_id) {
-                    tracing::debug!("Subscription to a currently subscribed topic rejected");
-                    self.inbound_protocol.stream_closed();
+                if self.inbound_subscriptions.remove(&topic_id).is_some() {
+                    // The remote opened another stream for a topic it is
+                    // subscribed to: the newest stream carries the
+                    // subscription. Removing the subscription dropped its
+                    // `_replace`, which resets the older stream.
+                    tracing::debug!("Subscription replaced by a newer stream for the topic");
+                    self.pending_events
+                        .push_back(ConnectionHandlerEvent::NotifyBehaviour(
+                            Event::Unsubscribed {
+                                topic_id: topic_id.clone(),
+                                reason: UnsubscribeReason::Replaced,
+                            },
+                        ));
+                } else if self.inbound_subscriptions.len() >= self.config.max_topic_subscription() {
+                    tracing::debug!("Subscription over the topic subscription limit rejected");
+                    framed
+                        .into_inner()
+                        .reset(StreamErrorCode::RESOURCE_LIMIT_EXCEEDED);
                     return;
                 }
 
-                self.inbound_subscriptions
-                    .insert(subscription.topic_id.clone());
+                let id = self.next_inbound_id;
+                self.next_inbound_id += 1;
+                let (replace, replaced) = oneshot::channel();
+                self.inbound_subscriptions.insert(
+                    topic_id.clone(),
+                    InboundSubscription {
+                        id,
+                        _replace: replace,
+                    },
+                );
 
                 // The remote subscribed to this topic: set up the stream we
                 // send the topic's pieces on, and hand its sender to the
                 // application.
                 let (sender, receiver) = bounded(self.config.max_send_queue_limit().get());
                 self.inbound_substreams.push(Inbound::new(
-                    subscription.topic_id.clone(),
+                    topic_id.clone(),
+                    id,
                     receiver,
                     framed,
+                    replaced,
                 ));
                 self.pending_events
                     .push_back(ConnectionHandlerEvent::NotifyBehaviour(Event::Subscribed {
-                        topic_id: subscription.topic_id,
+                        topic_id,
                         sender,
                     }));
             }
@@ -351,7 +457,7 @@ impl ConnectionHandler for Handler {
                 // We subscribed to this topic: forward what we receive on the
                 // stream to the topic's channel. If the topic was
                 // unsubscribed in the meantime, the channel is closed and the
-                // stream closes right away.
+                // stream is reset right away.
                 self.outbound_substreams.push(Outbound::new(
                     topic_id,
                     self.peer_id,

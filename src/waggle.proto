@@ -1,13 +1,13 @@
-syntax = "proto2";
+syntax = "proto3";
 
 package waggle.pb;
 
 message TopicSubscription {
-  required bytes topicID = 1;
+  bytes topicID = 1;
 }
 
 message ObjectPieces {
-  required bytes objectID = 2;
-  optional bytes piecesMetadata = 3;
-  optional bytes pieces = 4;
+  optional bytes objectID = 1;
+  optional bytes piecesMetadata = 2;
+  optional bytes pieces = 3;
 }

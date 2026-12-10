@@ -25,41 +25,54 @@ pub(crate) mod proto {
 }
 
 use std::iter;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use asynchronous_codec::{Decoder, Encoder, Framed};
 use bytes::BytesMut;
-use futures::future::BoxFuture;
-use futures::{FutureExt, SinkExt, StreamExt};
-use libp2p::StreamProtocol;
-use libp2p::core::upgrade::{InboundUpgrade, OutboundUpgrade, UpgradeInfo};
-use libp2p::futures::{AsyncRead, AsyncWrite};
+use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture};
+use libp2p::{
+    Stream, StreamProtocol,
+    core::upgrade::{InboundUpgrade, OutboundUpgrade, UpgradeInfo},
+    futures::{AsyncRead, AsyncWrite},
+    swarm::{StreamErrorCode, StreamReset},
+};
 
-use crate::protocol::proto::TopicSubscription;
+const WAGGLE_PROTOCOL: &str = "/waggle/1.0";
 
-const WAGGLE_PROTOCL: &str = "/waggle/1.0";
+/// The maximum length in bytes of a topic id.
+pub const MAX_TOPIC_ID_LEN: usize = 1024;
 
-/// Protocol upgrade. On negotiation, creates a framed
-/// substream for encoding and decoding protobuf messages.
+/// The maximum size in bytes of an encoded [`proto::TopicSubscription`]: a
+/// topic id of [`MAX_TOPIC_ID_LEN`] bytes, with its tag and its length.
+const MAX_SUBSCRIPTION_SIZE: usize = MAX_TOPIC_ID_LEN + 3;
+
+/// The error code the remote reset the stream with, if `error` reports a
+/// reset by the remote.
+///
+/// This is [`StreamErrorCode::NO_ERROR`] if the remote sent none, or if the
+/// stream muxer does not transmit error codes.
+pub(crate) fn reset_code(error: &prost_codec::Error) -> Option<StreamErrorCode> {
+    StreamReset::from_error(error).map(|reset| reset.code())
+}
+
+/// Whether `error` reports a message that is invalid or too large, as opposed
+/// to a failure of the stream.
+pub(crate) fn is_invalid_message(error: &prost_codec::Error) -> bool {
+    std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidData)
+}
+
+/// Protocol upgrade of the streams the remote opens. On negotiation, reads
+/// the remote's [`proto::TopicSubscription`], and creates a framed substream
+/// for encoding protobuf messages.
 #[derive(Debug, Clone)]
 pub struct InboundProtocol {
     max_protobuf_size: usize,
-    max_open_streams: usize,
-    current_open_streams: Arc<AtomicUsize>,
 }
 
 impl InboundProtocol {
-    pub(crate) fn new(max_protobuf_size: usize, max_open_streams: usize) -> Self {
-        Self {
-            max_protobuf_size,
-            max_open_streams,
-            current_open_streams: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    pub(crate) fn stream_closed(&mut self) {
-        self.current_open_streams.fetch_sub(1, Ordering::SeqCst);
+    pub(crate) fn new(max_protobuf_size: usize) -> Self {
+        Self { max_protobuf_size }
     }
 }
 
@@ -68,37 +81,47 @@ impl UpgradeInfo for InboundProtocol {
     type InfoIter = iter::Once<StreamProtocol>;
 
     fn protocol_info(&self) -> Self::InfoIter {
-        iter::once(StreamProtocol::new(WAGGLE_PROTOCL))
+        iter::once(StreamProtocol::new(WAGGLE_PROTOCOL))
     }
 }
 
-impl<C> InboundUpgrade<C> for InboundProtocol
-where
-    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    type Output = (TopicSubscription, Framed<C, PieceCodec>);
+impl InboundUpgrade<Stream> for InboundProtocol {
+    /// The topic the remote subscribed to, and the stream to send its pieces
+    /// on.
+    type Output = (Vec<u8>, Framed<Stream, PieceCodec>);
     type Error = Error;
     type Future = BoxFuture<'static, Result<Self::Output, Self::Error>>;
 
-    fn upgrade_inbound(self, stream: C, _: Self::Info) -> Self::Future {
-        let current_open_streams = self.current_open_streams.clone();
-        let max_open_streams = self.max_open_streams;
+    fn upgrade_inbound(self, stream: Stream, _: Self::Info) -> Self::Future {
         async move {
-            let mut framed = Framed::new(stream, SubscriptionCodec::new(self.max_protobuf_size));
-            let subscription = framed.next().await.ok_or(Error::ClosedStream)??;
-            let parts = framed.into_parts().map_codec(Into::into);
-            let framed = Framed::from_parts(parts);
-            current_open_streams
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                    (cur < max_open_streams).then_some(cur + 1)
-                })
-                .map_err(|_| Error::MaxStreamsReached)?;
-            Ok((subscription, framed))
+            let mut framed = Framed::new(stream, SubscriptionCodec::new());
+            let error = match framed.next().await {
+                Some(Ok(subscription)) if subscription.topic_id.len() <= MAX_TOPIC_ID_LEN => {
+                    let parts = framed
+                        .into_parts()
+                        .map_codec(|_| PieceCodec::new(self.max_protobuf_size));
+                    return Ok((subscription.topic_id, Framed::from_parts(parts)));
+                }
+                Some(Ok(_)) => Error::TopicIdTooLong,
+                // The remote reset the stream: there is nothing left to reset.
+                Some(Err(error)) if reset_code(&error).is_some() => {
+                    return Err(Error::InvalidSubscription(error));
+                }
+                Some(Err(error)) => Error::InvalidSubscription(error),
+                None => return Err(Error::ClosedStream),
+            };
+            framed
+                .into_inner()
+                .reset(StreamErrorCode::PROTOCOL_VIOLATION);
+            Err(error)
         }
         .boxed()
     }
 }
 
+/// Protocol upgrade of the streams we open. On negotiation, sends our
+/// [`proto::TopicSubscription`], and creates a framed substream for decoding
+/// protobuf messages.
 #[derive(Debug)]
 pub struct OutboundProtocol {
     pub(crate) max_protobuf_size: usize,
@@ -110,7 +133,7 @@ impl UpgradeInfo for OutboundProtocol {
     type InfoIter = iter::Once<StreamProtocol>;
 
     fn protocol_info(&self) -> Self::InfoIter {
-        iter::once(StreamProtocol::new(WAGGLE_PROTOCL))
+        iter::once(StreamProtocol::new(WAGGLE_PROTOCOL))
     }
 }
 
@@ -127,12 +150,13 @@ where
             let subscription = proto::TopicSubscription {
                 topic_id: self.topic_id.clone(),
             };
-            let mut framed = Framed::new(stream, SubscriptionCodec::new(self.max_protobuf_size));
+            let mut framed = Framed::new(stream, SubscriptionCodec::new());
             framed.send(subscription).await?;
 
-            let parts = framed.into_parts().map_codec(Into::into);
-            let framed = Framed::from_parts(parts);
-            Ok((self.topic_id, framed))
+            let parts = framed
+                .into_parts()
+                .map_codec(|_| PieceCodec::new(self.max_protobuf_size));
+            Ok((self.topic_id, Framed::from_parts(parts)))
         }
         .boxed()
     }
@@ -142,16 +166,21 @@ where
 #[derive(Debug)]
 pub struct SubscriptionCodec {
     inner: prost_codec::Codec<proto::TopicSubscription>,
-    max_protobuf_size: usize,
 }
 
 impl SubscriptionCodec {
-    /// Creates a new `SubscriptionCodec` with the given maximum protobuf message size.
-    pub fn new(max_protobuf_size: usize) -> Self {
+    /// Creates a new `SubscriptionCodec`, which reads subscriptions to
+    /// topics with an id of up to [`MAX_TOPIC_ID_LEN`] bytes.
+    pub fn new() -> Self {
         Self {
-            inner: prost_codec::Codec::new(max_protobuf_size),
-            max_protobuf_size,
+            inner: prost_codec::Codec::new(MAX_SUBSCRIPTION_SIZE),
         }
+    }
+}
+
+impl Default for SubscriptionCodec {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -176,10 +205,11 @@ pub struct PieceCodec {
     inner: prost_codec::Codec<proto::ObjectPieces>,
 }
 
-impl From<SubscriptionCodec> for PieceCodec {
-    fn from(sub: SubscriptionCodec) -> Self {
+impl PieceCodec {
+    /// Creates a new `PieceCodec` with the given maximum protobuf message size.
+    pub fn new(max_protobuf_size: usize) -> Self {
         Self {
-            inner: prost_codec::Codec::new(sub.max_protobuf_size),
+            inner: prost_codec::Codec::new(max_protobuf_size),
         }
     }
 }
@@ -201,12 +231,12 @@ impl Decoder for PieceCodec {
 }
 
 #[derive(Debug, thiserror::Error)]
-/// Errors from negotiating waggle subscription streams.
+/// Errors from negotiating the subscription streams the remote opens.
 pub enum Error {
-    #[error("maximum number of open streams reached")]
-    MaxStreamsReached,
     #[error("Remote peer closed the stream before subscribing")]
     ClosedStream,
     #[error("Received an invalid topic subscription message: {0}")]
     InvalidSubscription(#[from] prost_codec::Error),
+    #[error("Received a subscription to a topic with an id of more than {MAX_TOPIC_ID_LEN} bytes")]
+    TopicIdTooLong,
 }

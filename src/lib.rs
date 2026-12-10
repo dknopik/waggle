@@ -18,7 +18,8 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
-//! Implementation of the [Waggle](https://github.com/libp2p/specs/pull/732) protocol.
+//! Implementation of the [Waggle](https://github.com/sukunrt/go-waggle/blob/main/spec/waggle.md)
+//! protocol.
 //!
 //! Waggle is a P2P pubsub protocol designed as a successor to Gossipsub, focused on
 //! the dissemination of incrementally reconstructed objects. Objects are split into
@@ -27,7 +28,8 @@
 //! # Design Highlights
 //!
 //! - **Per-topic streams** — Each topic uses dedicated streams. Subscribing opens a stream;
-//!   unsubscribing closes it.
+//!   unsubscribing resets it. A peer that will never send on a topic resets the stream as well. The
+//!   [error code](error_code) of the reset tells the two apart.
 //! - **Application-driven dissemination** — Subscribing to a topic hands the application one
 //!   receiver for the pieces all peers send on it. Each remote subscription hands it a sender for
 //!   one peer and topic. The application decides which pieces go to which peers.
@@ -48,4 +50,7 @@ pub(crate) mod substream;
 
 pub mod behaviour;
 pub mod config;
+pub mod error_code;
 pub mod handler;
+
+pub use protocol::MAX_TOPIC_ID_LEN;

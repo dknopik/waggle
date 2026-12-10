@@ -35,7 +35,8 @@ use libp2p::{
 
 use crate::{
     config::Config,
-    handler::{self, Delivery, HandlerIn, PieceSender, TopicEvent},
+    handler::{self, Delivery, HandlerIn, PieceSender, TopicEvent, UnsubscribeReason},
+    protocol::MAX_TOPIC_ID_LEN,
 };
 
 /// Event emitted by the waggle behaviour.
@@ -44,7 +45,8 @@ pub enum Event {
     /// A remote peer subscribed to a topic.
     ///
     /// Pieces queued on `sender` are written to the peer's subscription
-    /// stream on this connection.
+    /// stream on this connection. Dropping every clone of `sender` tells the
+    /// peer that we will never send on the topic, see [`PieceSender`].
     Subscribed {
         /// The remote peer that subscribed.
         peer_id: PeerId,
@@ -57,9 +59,9 @@ pub enum Event {
     },
     /// A remote peer's subscription to a topic ended.
     ///
-    /// The peer unsubscribed, the stream failed, the connection closed, or
-    /// every clone of the subscription's `sender` was dropped. The `sender`
-    /// no longer accepts pieces.
+    /// The subscription's `sender` no longer accepts pieces. Unless the
+    /// `reason` is [`UnsubscribeReason::Replaced`], the peer is not
+    /// subscribed to the topic on this connection any more.
     Unsubscribed {
         /// The remote peer that unsubscribed.
         peer_id: PeerId,
@@ -67,7 +69,20 @@ pub enum Event {
         connection_id: ConnectionId,
         /// The topic it unsubscribed from.
         topic_id: Vec<u8>,
+        /// Why the subscription ended.
+        reason: UnsubscribeReason,
     },
+}
+
+/// Why [`Behaviour::subscribe`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SubscribeError {
+    /// The topic is subscribed already.
+    #[error("already subscribed to the topic")]
+    AlreadySubscribed,
+    /// The topic id is longer than [`MAX_TOPIC_ID_LEN`] bytes.
+    #[error("the topic id is longer than {MAX_TOPIC_ID_LEN} bytes")]
+    TopicIdTooLong,
 }
 
 /// Network behaviour that handles the waggle protocol.
@@ -111,17 +126,22 @@ impl Behaviour {
     /// Returns the receiver of the topic's [`TopicEvent`]s: the pieces all
     /// the peers we subscribed to send on the topic, along with the opening
     /// and closing of each peer's subscription stream. The subscription
-    /// lasts until the receiver is dropped, which closes the topic's streams
-    /// on every connection.
+    /// lasts until the receiver is dropped, which resets the topic's streams
+    /// on every connection with
+    /// [`UNSUBSCRIBE`](crate::error_code::UNSUBSCRIBE).
     ///
-    /// Returns `None` if the topic is already subscribed.
-    pub fn subscribe(&mut self, topic_id: Vec<u8>) -> Option<Receiver<TopicEvent>> {
+    /// Fails if the topic is already subscribed, or if its id is longer than
+    /// [`MAX_TOPIC_ID_LEN`] bytes.
+    pub fn subscribe(&mut self, topic_id: Vec<u8>) -> Result<Receiver<TopicEvent>, SubscribeError> {
+        if topic_id.len() > MAX_TOPIC_ID_LEN {
+            return Err(SubscribeError::TopicIdTooLong);
+        }
         if self
             .subscribed_topics
             .get(&topic_id)
             .is_some_and(|sender| !sender.is_closed())
         {
-            return None;
+            return Err(SubscribeError::AlreadySubscribed);
         }
 
         let (sender, receiver) = async_channel::bounded(self.config.max_receive_queue_len().get());
@@ -145,7 +165,7 @@ impl Behaviour {
             watched_topic
         }));
         self.subscribed_topics.insert(topic_id, sender);
-        Some(receiver)
+        Ok(receiver)
     }
 
     /// Tracks a newly established connection.
@@ -236,10 +256,11 @@ impl NetworkBehaviour for Behaviour {
                 topic_id,
                 sender,
             },
-            handler::Event::Unsubscribed { topic_id } => Event::Unsubscribed {
+            handler::Event::Unsubscribed { topic_id, reason } => Event::Unsubscribed {
                 peer_id,
                 connection_id,
                 topic_id,
+                reason,
             },
             handler::Event::Undelivered(delivery) => {
                 self.deliveries.push(delivery);
@@ -295,12 +316,27 @@ mod tests {
     fn dropping_receiver_unsubscribes() {
         let mut behaviour = Behaviour::new(Config::default());
         let receiver = behaviour.subscribe(TOPIC.to_vec()).unwrap();
-        assert!(behaviour.subscribe(TOPIC.to_vec()).is_none());
+        assert_eq!(
+            behaviour.subscribe(TOPIC.to_vec()).unwrap_err(),
+            SubscribeError::AlreadySubscribed
+        );
 
         drop(receiver);
         assert!(poll(&mut behaviour).is_pending());
         assert!(behaviour.subscribed_topics.is_empty());
-        assert!(behaviour.subscribe(TOPIC.to_vec()).is_some());
+        assert!(behaviour.subscribe(TOPIC.to_vec()).is_ok());
+    }
+
+    #[test]
+    fn topic_id_length_limit() {
+        let mut behaviour = Behaviour::new(Config::default());
+        assert!(behaviour.subscribe(vec![0; MAX_TOPIC_ID_LEN]).is_ok());
+        assert_eq!(
+            behaviour
+                .subscribe(vec![0; MAX_TOPIC_ID_LEN + 1])
+                .unwrap_err(),
+            SubscribeError::TopicIdTooLong
+        );
     }
 
     #[test]
@@ -311,7 +347,7 @@ mod tests {
 
         // The dropped receiver does not end the new subscription.
         assert!(poll(&mut behaviour).is_pending());
-        assert!(behaviour.subscribe(TOPIC.to_vec()).is_none());
+        assert!(behaviour.subscribe(TOPIC.to_vec()).is_err());
     }
 
     #[test]
