@@ -24,6 +24,7 @@ use std::{collections::HashSet, num::NonZeroUsize, sync::Arc};
 #[derive(Debug, Clone)]
 pub struct Config {
     max_send_queue_limit: NonZeroUsize,
+    max_pending_metadata: NonZeroUsize,
     max_receive_queue_len: NonZeroUsize,
     max_topic_subscription: usize,
     max_protobuf_size: usize,
@@ -35,8 +36,9 @@ impl Config {
     /// topic.
     ///
     /// When the queue is full, the topic's
-    /// [`PieceSender`](crate::handler::PieceSender) rejects further messages
+    /// [`PieceSender`](crate::handler::PieceSender) rejects further pieces
     /// with [`TrySendError::Full`](async_channel::TrySendError::Full).
+    /// Metadata is not queued, see [`Self::max_pending_metadata`].
     ///
     /// Defaults to 100.
     pub fn max_send_queue_limit(&self) -> NonZeroUsize {
@@ -47,6 +49,25 @@ impl Config {
     /// one topic.
     pub fn set_max_send_queue_limit(mut self, len: NonZeroUsize) -> Self {
         self.max_send_queue_limit = len;
+        self
+    }
+
+    /// The maximum number of objects whose metadata waits to be sent to one
+    /// peer on one topic.
+    ///
+    /// A [`PieceSender`](crate::handler::PieceSender) keeps the current
+    /// metadata of each object until it is sent. When the metadata of more
+    /// objects than this waits, the one that waited the longest is dropped.
+    ///
+    /// Defaults to 1024.
+    pub fn max_pending_metadata(&self) -> NonZeroUsize {
+        self.max_pending_metadata
+    }
+
+    /// Sets the maximum number of objects whose metadata waits to be sent to
+    /// one peer on one topic.
+    pub fn set_max_pending_metadata(mut self, len: NonZeroUsize) -> Self {
+        self.max_pending_metadata = len;
         self
     }
 
@@ -113,6 +134,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             max_send_queue_limit: NonZeroUsize::new(100).expect("100 is non-zero"),
+            max_pending_metadata: NonZeroUsize::new(1024).expect("1024 is non-zero"),
             max_receive_queue_len: NonZeroUsize::new(100).expect("100 is non-zero"),
             max_topic_subscription: 50,
             topic_whitelist: None,

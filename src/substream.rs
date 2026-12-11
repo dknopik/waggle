@@ -23,14 +23,15 @@ use std::{
     task::{Context, Poll},
 };
 
-use async_channel::{Receiver, Sender, TrySendError};
+use async_channel::{Sender, TrySendError};
 use asynchronous_codec::Framed;
 use futures::{AsyncWriteExt, Sink, Stream, StreamExt, future::BoxFuture};
 use libp2p::{PeerId, Stream as Libp2pStream, swarm::ConnectionId};
 
 use crate::{
-    handler::{Delivery, ObjectPieces, TopicEvent},
+    handler::{Delivery, TopicEvent},
     protocol::PieceCodec,
+    sender::PieceReceiver,
 };
 
 /// A per-topic outbound subscription stream.
@@ -262,23 +263,17 @@ impl Future for Outbound {
     }
 }
 
-/// Queues object pieces for a remote peer subscribed to a topic.
-///
-/// Handed to the application for every remote subscription. The pieces are
-/// written to the subscription stream the peer opened. Holds up to
-/// [`Config::max_send_queue_limit`](crate::config::Config::max_send_queue_limit)
-/// messages.
-pub type PieceSender = Sender<ObjectPieces>;
-
 /// A per-topic inbound stream writer.
 ///
-/// Reads the messages of one topic from its channel and writes them to the
-/// subscription stream the remote peer opened for that topic. The future
-/// completes with the topic when the remote closes its half of the stream,
-/// every sender of the channel is dropped, or a write fails.
+/// Writes the messages of one topic to the subscription stream the remote
+/// peer opened for that topic. Each message is taken from the
+/// [`PieceReceiver`] only once the stream accepts it, so that it carries the
+/// metadata that is current by then, rather than when the one before it was
+/// written. The future completes with the topic when the remote closes its
+/// half of the stream, every sender is dropped, or a write fails.
 pub struct Inbound {
     topic: Vec<u8>,
-    receiver: Pin<Box<Receiver<ObjectPieces>>>,
+    receiver: PieceReceiver,
     framed: Pin<Box<Framed<Libp2pStream, PieceCodec>>>,
     state: InboundState,
 }
@@ -286,33 +281,35 @@ pub struct Inbound {
 impl Inbound {
     /// Creates a new `Inbound` stream writer for a topic.
     ///
-    /// `receiver` is the channel with the messages to send on `topic`.
-    /// `framed` is the subscription stream the remote peer opened.
+    /// `receiver` yields the messages to send on `topic`. `framed` is the
+    /// subscription stream the remote peer opened.
     pub(crate) fn new(
         topic: Vec<u8>,
-        receiver: Receiver<ObjectPieces>,
+        receiver: PieceReceiver,
         framed: Framed<Libp2pStream, PieceCodec>,
     ) -> Self {
         Self {
             topic,
-            receiver: Box::pin(receiver),
+            receiver,
             framed: Box::pin(framed),
-            state: InboundState::WaitingMessage,
+            state: InboundState::Idle,
         }
+    }
+
+    /// Ends the writer.
+    fn close(&mut self) -> Poll<Vec<u8>> {
+        self.state = InboundState::Closed;
+        Poll::Ready(self.topic.clone())
     }
 }
 
 enum InboundState {
-    /// Waiting for the next message from the channel.
-    WaitingMessage,
-    /// A message was received; watching for sink readiness.
-    WaitingReady { message: ObjectPieces },
+    /// Nothing is being written: waiting for the next message.
+    Idle,
     /// A message was accepted; the sink is flushing it.
     Flushing,
     /// The writer ended.
     Closed,
-    /// Temporary state used during state transitions.
-    Poisoned,
 }
 
 impl Future for Inbound {
@@ -335,73 +332,54 @@ impl Future for Inbound {
                     tracing::debug!(topic = ?this.topic, "Inbound stream error: {err}")
                 }
             }
-            this.state = InboundState::Closed;
-            return Poll::Ready(this.topic.clone());
+            return this.close();
         }
 
         loop {
-            let state = std::mem::replace(&mut this.state, InboundState::Poisoned);
-            match state {
-                InboundState::WaitingMessage => match this.receiver.as_mut().poll_next(cx) {
-                    Poll::Ready(Some(message)) => {
-                        this.state = InboundState::WaitingReady { message };
-                    }
-                    // The channel is closed and drained: the local side stopped it.
-                    Poll::Ready(None) => {
-                        tracing::debug!(topic = ?this.topic, "Outbound channel closed");
-                        this.state = InboundState::Closed;
-                        return Poll::Ready(this.topic.clone());
-                    }
-                    Poll::Pending => {
-                        this.state = InboundState::WaitingMessage;
-                        return Poll::Pending;
-                    }
-                },
-                InboundState::WaitingReady { message } => {
+            match this.state {
+                InboundState::Idle => {
+                    // The message is only taken once the sink accepts it.
                     match Sink::poll_ready(this.framed.as_mut(), cx) {
-                        Poll::Ready(Ok(())) => {
-                            match Sink::start_send(this.framed.as_mut(), message.into()) {
-                                Ok(()) => this.state = InboundState::Flushing,
-                                Err(err) => {
-                                    tracing::debug!(
-                                        topic = ?this.topic,
-                                        "Failed to send message on inbound stream: {err}"
-                                    );
-                                    this.state = InboundState::Closed;
-                                    return Poll::Ready(this.topic.clone());
-                                }
-                            }
-                        }
+                        Poll::Ready(Ok(())) => {}
                         Poll::Ready(Err(err)) => {
                             tracing::debug!(topic = ?this.topic, "Inbound stream error: {err}");
-                            this.state = InboundState::Closed;
-                            return Poll::Ready(this.topic.clone());
+                            return this.close();
                         }
-                        Poll::Pending => {
-                            this.state = InboundState::WaitingReady { message };
-                            return Poll::Pending;
+                        Poll::Pending => return Poll::Pending,
+                    }
+                    match this.receiver.poll_next_unpin(cx) {
+                        Poll::Ready(Some(message)) => {
+                            if let Err(err) = Sink::start_send(this.framed.as_mut(), message.into())
+                            {
+                                tracing::debug!(
+                                    topic = ?this.topic,
+                                    "Failed to send message on inbound stream: {err}"
+                                );
+                                return this.close();
+                            }
+                            this.state = InboundState::Flushing;
                         }
+                        // Every sender was dropped, and all they sent is
+                        // written: the local side stopped it.
+                        Poll::Ready(None) => {
+                            tracing::debug!(topic = ?this.topic, "Outbound channel closed");
+                            return this.close();
+                        }
+                        Poll::Pending => return Poll::Pending,
                     }
                 }
                 InboundState::Flushing => match Sink::poll_flush(this.framed.as_mut(), cx) {
-                    Poll::Ready(Ok(())) => this.state = InboundState::WaitingMessage,
+                    Poll::Ready(Ok(())) => this.state = InboundState::Idle,
                     Poll::Ready(Err(err)) => {
                         tracing::debug!(
                             topic = ?this.topic,
                             "Failed to flush inbound stream: {err}"
                         );
-                        this.state = InboundState::Closed;
-                        return Poll::Ready(this.topic.clone());
+                        return this.close();
                     }
-                    Poll::Pending => {
-                        this.state = InboundState::Flushing;
-                        return Poll::Pending;
-                    }
+                    Poll::Pending => return Poll::Pending,
                 },
                 InboundState::Closed => return Poll::Ready(this.topic.clone()),
-                InboundState::Poisoned => {
-                    panic!("entered poisoned inbound stream state")
-                }
             }
         }
     }

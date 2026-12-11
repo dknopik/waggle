@@ -24,7 +24,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use async_channel::{Sender, bounded};
+use async_channel::Sender;
 use bytes::Bytes;
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use libp2p::{
@@ -38,7 +38,7 @@ use libp2p::{
     },
 };
 
-pub use crate::substream::PieceSender;
+pub use crate::sender::{PieceReceiver, PieceSender, SubscriptionClosed, piece_channel};
 use crate::{
     config::Config,
     protocol::{InboundProtocol, OutboundProtocol, proto},
@@ -63,7 +63,7 @@ pub enum HandlerIn {
 #[derive(Debug)]
 pub enum Event {
     /// The remote peer sent a valid subscription.
-    /// `sender` queues pieces for the remote on this subscription.
+    /// `sender` sends pieces and metadata to the remote on this subscription.
     Subscribed {
         topic_id: Vec<u8>,
         sender: PieceSender,
@@ -131,11 +131,12 @@ pub enum TopicEvent {
     },
 }
 
-/// A set of object pieces of one object, exchanged with a peer on a topic.
+/// A message about one object, exchanged with a peer on a topic: pieces of
+/// the object, the sender's metadata about it, or both.
 ///
 /// The fields are [`Bytes`], so cloning them does not copy their content:
-/// what is sent to several peers can be queued for each of them without
-/// holding it in memory once per peer.
+/// what is sent to several peers can be handed to the [`PieceSender`] of each
+/// of them without holding it in memory once per peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectPieces {
     pub object_id: Bytes,
@@ -332,7 +333,10 @@ impl ConnectionHandler for Handler {
                 // The remote subscribed to this topic: set up the stream we
                 // send the topic's pieces on, and hand its sender to the
                 // application.
-                let (sender, receiver) = bounded(self.config.max_send_queue_limit().get());
+                let (sender, receiver) = piece_channel(
+                    self.config.max_send_queue_limit(),
+                    self.config.max_pending_metadata(),
+                );
                 self.inbound_substreams.push(Inbound::new(
                     subscription.topic_id.clone(),
                     receiver,

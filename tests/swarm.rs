@@ -5,6 +5,7 @@
 use std::{num::NonZeroUsize, time::Duration};
 
 use async_channel::{Receiver, Sender, TrySendError};
+use bytes::Bytes;
 use futures::StreamExt;
 use libp2p::{
     Multiaddr, PeerId, Swarm, SwarmBuilder,
@@ -16,7 +17,7 @@ use libp2p::{
 use waggle::{
     behaviour::{Behaviour, Event},
     config::Config,
-    handler::{ObjectPieces, PieceSender, TopicEvent},
+    handler::{ObjectPieces, PieceSender, SubscriptionClosed, TopicEvent},
 };
 
 const TOPIC: &[u8] = b"topic";
@@ -223,9 +224,52 @@ async fn connect(a: &Node, b: &Node) -> (PieceSender, PieceSender) {
 fn pieces(i: u8) -> ObjectPieces {
     ObjectPieces {
         object_id: vec![i].into(),
-        metadata: Some(vec![i, i].into()),
+        metadata: None,
         pieces: Some(vec![i; 3].into()),
     }
+}
+
+/// Queues the pieces of `message` on `sender`.
+fn send(sender: &PieceSender, message: &ObjectPieces) -> Result<(), TrySendError<(Bytes, Bytes)>> {
+    let pieces = message.pieces.clone().expect("no pieces to queue");
+    sender.try_send(message.object_id.clone(), pieces)
+}
+
+/// Sets the metadata of the object `object_id` to send on `sender`.
+fn set_metadata(sender: &PieceSender, object_id: &'static [u8], metadata: Vec<u8>) {
+    sender
+        .update_metadata(Bytes::from_static(object_id), |pending| {
+            *pending = Some(metadata.into())
+        })
+        .expect("subscription closed");
+}
+
+/// Queues large pieces on `sender` until its queue stays full: the peer
+/// stopped reading, and the transport's buffers are full. A queue full for a
+/// short while only means we sent faster than the writer drains. Returns the
+/// number of pieces queued.
+async fn fill_send_queue(sender: &PieceSender) -> u32 {
+    let mut sent = 0;
+    let mut full_polls = 0;
+    tokio::time::timeout(TIMEOUT, async {
+        while full_polls < 30 {
+            match send(sender, &large_pieces(sent)) {
+                Ok(()) => {
+                    sent += 1;
+                    full_polls = 0;
+                    tokio::task::yield_now().await;
+                }
+                Err(TrySendError::Full(_)) => {
+                    full_polls += 1;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(TrySendError::Closed(_)) => panic!("subscription closed"),
+            }
+        }
+    })
+    .await
+    .expect("send queue did not stay full");
+    sent
 }
 
 /// Pieces with a 32 KiB payload, so a few of them fill the transport's
@@ -244,9 +288,9 @@ async fn pieces_flow_both_ways() {
     let b = Node::spawn(Config::default());
     let (a_b, b_a) = connect(&a, &b).await;
 
-    a_b.try_send(pieces(1)).unwrap();
+    send(&a_b, &pieces(1)).unwrap();
     assert_eq!(b.recv(a.peer_id).await, pieces(1));
-    b_a.try_send(pieces(2)).unwrap();
+    send(&b_a, &pieces(2)).unwrap();
     assert_eq!(a.recv(b.peer_id).await, pieces(2));
 
     a.no_event().await;
@@ -261,9 +305,9 @@ async fn pieces_from_all_peers_share_the_receiver() {
     let (_a_b, b_a) = connect(&a, &b).await;
     let (_a_c, c_a) = connect(&a, &c).await;
 
-    b_a.try_send(pieces(1)).unwrap();
+    send(&b_a, &pieces(1)).unwrap();
     assert_eq!(a.recv(b.peer_id).await, pieces(1));
-    c_a.try_send(pieces(2)).unwrap();
+    send(&c_a, &pieces(2)).unwrap();
     assert_eq!(a.recv(c.peer_id).await, pieces(2));
 }
 
@@ -275,28 +319,8 @@ async fn full_receive_queue_pauses_reading() {
 
     // B stops reading once its receive queue is full. The transport's
     // buffers fill next, then A's send queue, which stays full instead of
-    // draining. A queue full for a short while only means A sent faster than
-    // its writer drains.
-    let mut sent = 0;
-    let mut full_polls = 0;
-    tokio::time::timeout(TIMEOUT, async {
-        while full_polls < 30 {
-            match a_b.try_send(large_pieces(sent)) {
-                Ok(()) => {
-                    sent += 1;
-                    full_polls = 0;
-                    tokio::task::yield_now().await;
-                }
-                Err(TrySendError::Full(_)) => {
-                    full_polls += 1;
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                Err(TrySendError::Closed(_)) => panic!("subscription closed"),
-            }
-        }
-    })
-    .await
-    .expect("send queue did not stay full");
+    // draining.
+    let sent = fill_send_queue(&a_b).await;
     assert!(b.topic().is_full());
 
     // Draining the queue resumes reading, without losing pieces.
@@ -313,19 +337,95 @@ async fn send_queue_limit() {
 
     // Nothing runs between these sends on the current-thread runtime.
     for i in 0..3 {
-        a_b.try_send(pieces(i)).unwrap();
+        send(&a_b, &pieces(i)).unwrap();
     }
-    assert!(matches!(
-        a_b.try_send(pieces(3)),
-        Err(TrySendError::Full(_))
-    ));
+    assert!(matches!(send(&a_b, &pieces(3)), Err(TrySendError::Full(_))));
     for i in 0..3 {
         assert_eq!(b.recv(a.peer_id).await, pieces(i));
     }
 
     // The writer made room as it drained the queue.
-    a_b.try_send(pieces(4)).unwrap();
+    send(&a_b, &pieces(4)).unwrap();
     assert_eq!(b.recv(a.peer_id).await, pieces(4));
+}
+
+#[tokio::test]
+async fn metadata_goes_along_with_pieces_or_alone() {
+    let a = Node::spawn(Config::default());
+    let b = Node::spawn(Config::default());
+    let (a_b, _b_a) = connect(&a, &b).await;
+
+    // Nothing runs between these on the current-thread runtime. The metadata
+    // is set after the pieces were queued, and still goes along with them.
+    send(&a_b, &pieces(1)).unwrap();
+    set_metadata(&a_b, &[1], vec![7]);
+    assert_eq!(
+        b.recv(a.peer_id).await,
+        ObjectPieces {
+            metadata: Some(vec![7].into()),
+            ..pieces(1)
+        }
+    );
+
+    // With no pieces of the object to go along with, it is sent on its own.
+    set_metadata(&a_b, &[1], vec![8]);
+    assert_eq!(
+        b.recv(a.peer_id).await,
+        ObjectPieces {
+            object_id: vec![1].into(),
+            metadata: Some(vec![8].into()),
+            pieces: None,
+        }
+    );
+
+    a.no_event().await;
+    b.no_event().await;
+}
+
+#[tokio::test]
+async fn metadata_passes_a_full_send_queue() {
+    const QUEUE_LEN: usize = 10;
+    const OBJECT: &[u8] = b"object";
+
+    let a = Node::spawn(
+        Config::default().set_max_send_queue_limit(NonZeroUsize::new(QUEUE_LEN).unwrap()),
+    );
+    let b = Node::spawn(Config::default().set_max_receive_queue_len(NonZeroUsize::new(2).unwrap()));
+    let (a_b, _b_a) = connect(&a, &b).await;
+
+    // B stopped reading: A's writer is stuck with one message, and
+    // `QUEUE_LEN` more are queued behind it.
+    let sent = fill_send_queue(&a_b).await;
+    assert!(a_b.is_full());
+
+    // The metadata needs no room in the queue. Each update replaces the one
+    // before, which was not sent.
+    for version in 0..5 {
+        set_metadata(&a_b, OBJECT, vec![version]);
+    }
+    assert_eq!(a_b.pending_metadata(), 1);
+
+    // Once B reads again, the metadata is the next message A's writer sends:
+    // ahead of all the queued pieces, once, and as of its last update.
+    let mut pieces_received = 0;
+    let mut pieces_after_metadata = None;
+    while pieces_received < sent {
+        let message = b.recv(a.peer_id).await;
+        if message.pieces.is_some() {
+            assert_eq!(message, large_pieces(pieces_received));
+            pieces_received += 1;
+            if let Some(count) = &mut pieces_after_metadata {
+                *count += 1;
+            }
+        } else {
+            assert_eq!(message.object_id, OBJECT);
+            assert_eq!(message.metadata, Some(vec![4].into()));
+            assert_eq!(pieces_after_metadata, None, "metadata sent twice");
+            pieces_after_metadata = Some(0);
+        }
+    }
+    assert_eq!(pieces_after_metadata, Some(QUEUE_LEN));
+    b.no_event().await;
 }
 
 #[tokio::test]
@@ -337,12 +437,12 @@ async fn dropping_receiver_unsubscribes() {
     b.unsubscribe();
     a.unsubscribed(b.peer_id).await;
     assert!(matches!(
-        a_b.try_send(pieces(0)),
+        send(&a_b, &pieces(0)),
         Err(TrySendError::Closed(_))
     ));
 
     // A's subscription to B is untouched.
-    b_a.try_send(pieces(1)).unwrap();
+    send(&b_a, &pieces(1)).unwrap();
     assert_eq!(a.recv(b.peer_id).await, pieces(1));
 }
 
@@ -359,7 +459,7 @@ async fn subscribing_again_after_dropping_receiver() {
     b.subscribe().await;
     let a_b = a.subscribed(b.peer_id).await;
     b.opened(a.peer_id).await;
-    a_b.try_send(pieces(0)).unwrap();
+    send(&a_b, &pieces(0)).unwrap();
     assert_eq!(b.recv(a.peer_id).await, pieces(0));
 }
 
@@ -371,7 +471,7 @@ async fn dropping_sender_ends_subscription() {
 
     // The piece fills B's receive queue, so the end of the stream waits for
     // room behind it.
-    a_b.try_send(pieces(0)).unwrap();
+    send(&a_b, &pieces(0)).unwrap();
     drop(a_b);
     a.unsubscribed(b.peer_id).await;
     assert_eq!(b.recv(a.peer_id).await, pieces(0));
@@ -393,13 +493,17 @@ async fn connection_close_ends_everything() {
     b.no_event().await;
 
     assert!(matches!(
-        a_b.try_send(pieces(0)),
+        send(&a_b, &pieces(0)),
         Err(TrySendError::Closed(_))
     ));
     assert!(matches!(
-        b_a.try_send(pieces(0)),
+        send(&b_a, &pieces(0)),
         Err(TrySendError::Closed(_))
     ));
+    assert_eq!(
+        a_b.update_metadata(Bytes::from_static(b"object"), |_| {}),
+        Err(SubscriptionClosed)
+    );
 }
 
 #[tokio::test]
@@ -409,8 +513,8 @@ async fn connection_close_delivers_waiting_pieces() {
     let (a_b, _b_a) = connect(&a, &b).await;
 
     // The first piece fills B's receive queue, the second waits for room.
-    a_b.try_send(pieces(0)).unwrap();
-    a_b.try_send(pieces(1)).unwrap();
+    send(&a_b, &pieces(0)).unwrap();
+    send(&a_b, &pieces(1)).unwrap();
     tokio::time::timeout(TIMEOUT, async {
         while !b.topic().is_full() {
             tokio::time::sleep(Duration::from_millis(10)).await;

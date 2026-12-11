@@ -31,6 +31,10 @@
 //! - **Application-driven dissemination** — Subscribing to a topic hands the application one
 //!   receiver for the pieces all peers send on it. Each remote subscription hands it a sender for
 //!   one peer and topic. The application decides which pieces go to which peers.
+//! - **Metadata next to the queue** — The pieces for a peer are queued. The metadata of an object
+//!   is not: the sender keeps the current one, and it is read when a message is written to the
+//!   stream. What a peer is told is up to date however long its queue is, and telling it needs no
+//!   room in the queue.
 //! - **Application-defined scoring** — Peer scoring is left entirely to the application. The
 //!   protocol surfaces relevant events but does not bake in scoring.
 //! - **Opaque identifiers** — Topics, objects, and piece metadata are opaque to the protocol;
@@ -43,6 +47,7 @@
 //! [`NetworkBehaviour`](libp2p::swarm::NetworkBehaviour) implementation.
 
 mod protocol;
+mod sender;
 
 pub(crate) mod substream;
 

@@ -43,8 +43,8 @@ use crate::{
 pub enum Event {
     /// A remote peer subscribed to a topic.
     ///
-    /// Pieces queued on `sender` are written to the peer's subscription
-    /// stream on this connection.
+    /// The pieces and the metadata handed to `sender` are written to the
+    /// peer's subscription stream on this connection.
     Subscribed {
         /// The remote peer that subscribed.
         peer_id: PeerId,
@@ -52,7 +52,7 @@ pub enum Event {
         connection_id: ConnectionId,
         /// The topic it subscribed to.
         topic_id: Vec<u8>,
-        /// Queues pieces for the peer on this subscription.
+        /// Sends pieces and metadata to the peer on this subscription.
         sender: PieceSender,
     },
     /// A remote peer's subscription to a topic ended.
