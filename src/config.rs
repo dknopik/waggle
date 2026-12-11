@@ -20,6 +20,14 @@
 
 use std::{collections::HashSet, num::NonZeroUsize, sync::Arc};
 
+use libp2p::core::protocol_io::Observer;
+
+/// Observes one decoded ObjectPieces entry before delivery to the topic receiver.
+///
+/// Arguments are the topic ID and lengths of the encoded pieces, pieces metadata, and
+/// object ID values, respectively. Absent and empty values both have length zero.
+pub type ReceiveObserver = fn(&[u8], usize, usize, usize);
+
 /// Configuration for a Waggle protocol instance.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -28,10 +36,24 @@ pub struct Config {
     max_receive_queue_len: NonZeroUsize,
     max_topic_subscription: usize,
     max_protobuf_size: usize,
+    pub(crate) io_observer: Option<Observer>,
+    pub(crate) receive_observer: Option<ReceiveObserver>,
     pub(crate) topic_whitelist: Option<Arc<HashSet<Vec<u8>>>>,
 }
 
 impl Config {
+    /// Observe positive carrier I/O starting with the subscription upgrade in either role.
+    pub fn set_protocol_io_observer(mut self, observer: Observer) -> Self {
+        self.io_observer = Some(observer);
+        self
+    }
+
+    /// Installs a synchronous observer that must return without blocking stream polling.
+    pub fn set_receive_observer(mut self, observer: ReceiveObserver) -> Self {
+        self.receive_observer = Some(observer);
+        self
+    }
+
     /// The maximum number of messages queued for sending to one peer on one
     /// topic.
     ///
@@ -138,6 +160,8 @@ impl Default for Config {
             max_receive_queue_len: NonZeroUsize::new(100).expect("100 is non-zero"),
             max_topic_subscription: 50,
             topic_whitelist: None,
+            io_observer: None,
+            receive_observer: None,
             max_protobuf_size: 65536,
         }
     }

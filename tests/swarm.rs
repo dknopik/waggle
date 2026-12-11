@@ -229,10 +229,21 @@ fn pieces(i: u8) -> ObjectPieces {
     }
 }
 
-/// Queues the pieces of `message` on `sender`.
+/// Hands `message` to `sender`: its metadata, if any, then its pieces, if
+/// any. Nothing runs in between on the current-thread runtime, so both are
+/// sent in one message.
 fn send(sender: &PieceSender, message: &ObjectPieces) -> Result<(), TrySendError<(Bytes, Bytes)>> {
-    let pieces = message.pieces.clone().expect("no pieces to queue");
-    sender.try_send(message.object_id.clone(), pieces)
+    if let Some(metadata) = &message.metadata {
+        sender
+            .update_metadata(message.object_id.clone(), |pending| {
+                *pending = Some(metadata.clone())
+            })
+            .expect("subscription closed");
+    }
+    match &message.pieces {
+        Some(pieces) => sender.try_send(message.object_id.clone(), pieces.clone()),
+        None => Ok(()),
+    }
 }
 
 /// Sets the metadata of the object `object_id` to send on `sender`.
@@ -280,6 +291,46 @@ fn large_pieces(i: u32) -> ObjectPieces {
         metadata: None,
         pieces: Some(vec![0; 32 * 1024].into()),
     }
+}
+
+#[tokio::test]
+async fn receive_observer_counts_each_decoded_entry_once() {
+    use std::sync::Mutex;
+
+    static SEEN: Mutex<Vec<[usize; 3]>> = Mutex::new(Vec::new());
+    fn observe(topic: &[u8], pieces: usize, metadata: usize, id: usize) {
+        assert_eq!(topic, TOPIC);
+        SEEN.lock().unwrap().push([pieces, metadata, id]);
+    }
+
+    let mut a = Node::spawn(Config::default());
+    let mut b = Node::spawn(Config::default().set_receive_observer(observe));
+    let (a_b, _) = connect(&mut a, &mut b).await;
+    let entries = [
+        ObjectPieces {
+            object_id: vec![2; 2].into(),
+            metadata: Some(vec![3; 4].into()),
+            pieces: None,
+        },
+        ObjectPieces {
+            object_id: vec![3; 3].into(),
+            metadata: None,
+            pieces: Some(vec![4; 5].into()),
+        },
+        ObjectPieces {
+            object_id: vec![4; 4].into(),
+            metadata: Some(vec![5; 6].into()),
+            pieces: Some(vec![6; 7].into()),
+        },
+    ];
+    for entry in entries.iter().chain(entries.iter()) {
+        send(&a_b, entry).unwrap();
+        assert_eq!(&b.recv(a.peer_id).await, entry);
+    }
+    assert_eq!(
+        *SEEN.lock().unwrap(),
+        [[0, 4, 2], [5, 0, 3], [7, 6, 4]].repeat(2)
+    );
 }
 
 #[tokio::test]
@@ -534,4 +585,122 @@ async fn connection_close_delivers_waiting_pieces() {
     assert_eq!(b.recv(a.peer_id).await, pieces(0));
     assert_eq!(b.recv(a.peer_id).await, pieces(1));
     b.closed(a.peer_id).await;
+}
+
+#[tokio::test]
+async fn selected_io_includes_subscriptions_and_owned_piece_frames_in_both_roles() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+
+    use libp2p::core::protocol_io::{
+        Direction, ObjectBytes, ObjectKey, ObjectPath, Observe, Observer, PartitionLabel,
+    };
+
+    #[derive(Default)]
+    struct Counts {
+        rx: AtomicUsize,
+        tx: AtomicUsize,
+        rx_settled: AtomicUsize,
+        tx_settled: AtomicUsize,
+        frames: Mutex<Vec<(Vec<u8>, ObjectBytes)>>,
+    }
+
+    impl Observe for Counts {
+        fn received(&self, bytes: usize) {
+            self.rx.fetch_add(bytes, Relaxed);
+        }
+
+        fn transmitted(&self, bytes: usize) {
+            self.tx.fetch_add(bytes, Relaxed);
+        }
+
+        fn observes_object(&self, path: ObjectPath, topic: &[u8]) -> bool {
+            path == ObjectPath::WagglePiece && topic == TOPIC
+        }
+
+        fn transmitted_object(&self, key: &ObjectKey, bytes: ObjectBytes) {
+            assert_eq!(key.topic(), TOPIC);
+            self.frames.lock().unwrap().push((key.id().to_vec(), bytes));
+        }
+
+        fn observes_partition(&self, _: Direction) -> bool {
+            true
+        }
+
+        fn topic_category(&self, topic: &[u8]) -> PartitionLabel {
+            assert_eq!(topic, TOPIC);
+            PartitionLabel::Topic(0)
+        }
+
+        fn partitioned(&self, direction: Direction, label: PartitionLabel, bytes: usize) {
+            assert_eq!(label, PartitionLabel::Topic(0));
+            let partition = match direction {
+                Direction::Receive => &self.rx_settled,
+                Direction::Transmit => &self.tx_settled,
+            };
+            partition.fetch_add(bytes, Relaxed);
+        }
+
+        fn unresolved_object(&self, _: usize) {
+            panic!("test frames have known owners");
+        }
+    }
+
+    let a_io = Arc::new(Counts::default());
+    let b_io = Arc::new(Counts::default());
+    let a = Node::spawn(Config::default().set_protocol_io_observer(Observer(a_io.clone())));
+    let b = Node::spawn(Config::default().set_protocol_io_observer(Observer(b_io.clone())));
+    let (a_b, b_a) = connect(&a, &b).await;
+    let subscription_bytes = TOPIC.len() + 3; // Framing, field key and field length.
+    for io in [&a_io, &b_io] {
+        assert_eq!(io.tx.load(Relaxed), subscription_bytes);
+        assert_eq!(io.rx.load(Relaxed), subscription_bytes);
+        assert!(io.frames.lock().unwrap().is_empty());
+    }
+
+    let combined = ObjectPieces {
+        metadata: Some(vec![7, 7].into()),
+        ..pieces(7)
+    };
+    let metadata_only = ObjectPieces {
+        object_id: vec![9, 8].into(),
+        metadata: Some(vec![1].into()),
+        pieces: None,
+    };
+    send(&a_b, &combined).unwrap();
+    send(&b_a, &metadata_only).unwrap();
+    assert_eq!(b.recv(a.peer_id).await, combined);
+    assert_eq!(a.recv(b.peer_id).await, metadata_only);
+    assert_eq!(
+        *a_io.frames.lock().unwrap(),
+        [(
+            vec![7],
+            ObjectBytes {
+                data: 3,
+                control: 3,
+                framing: 7
+            }
+        )],
+    );
+    assert_eq!(
+        *b_io.frames.lock().unwrap(),
+        [(
+            vec![9, 8],
+            ObjectBytes {
+                data: 0,
+                control: 3,
+                framing: 5
+            }
+        )],
+    );
+    assert_eq!(a_io.tx.load(Relaxed), subscription_bytes + 13);
+    assert_eq!(b_io.tx.load(Relaxed), subscription_bytes + 8);
+    assert_eq!(a_io.rx.load(Relaxed), subscription_bytes + 8);
+    assert_eq!(b_io.rx.load(Relaxed), subscription_bytes + 13);
+    for io in [&a_io, &b_io] {
+        assert_eq!(io.rx_settled.load(Relaxed), io.rx.load(Relaxed));
+        assert_eq!(io.tx_settled.load(Relaxed), io.tx.load(Relaxed));
+    }
 }
